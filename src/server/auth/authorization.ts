@@ -23,6 +23,7 @@ export const permissions = [
   "dashboard.view",
   "reservations.manage",
   "guests.manage",
+  "loyalty.manage",
   "folios.manage",
   "payments.manage",
   // Deleting a recorded payment (refunds stay under payments.manage).
@@ -63,6 +64,7 @@ const roleDefaults: Record<Role, ReadonlySet<Permission>> = {
     "dashboard.view",
     "reservations.manage",
     "guests.manage",
+    "loyalty.manage",
     "folios.manage",
     "payments.manage",
     "companies.manage",

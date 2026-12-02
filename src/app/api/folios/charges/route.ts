@@ -52,8 +52,7 @@ type ChargeContext = {
 
 function taxAmount(context: ChargeContext, amountCents: number, override?: number, reason?: string) {
   if (override !== undefined && !reason) throw new Error("A reason is required when tax is changed manually.");
-  // Owner rule: only room rent is taxed; every extra charge is non-taxable.
-  if (context.taxExempt || !context.taxable || !/room rent/i.test(context.typeName)) return 0;
+  if (context.taxExempt || !context.taxable) return 0;
   return override ?? Math.round((amountCents * context.taxRateBasisPoints) / 10_000);
 }
 
@@ -84,6 +83,11 @@ async function handlePOST(request: Request) {
           and (${input.folioId ?? null}::uuid is null or f.id = ${input.folioId ?? null}::uuid)
           and (${input.reservationId ?? null}::uuid is null or f.reservation_id = ${input.reservationId ?? null}::uuid)
           and f.status <> 'closed' and ct.active = true
+          and (${input.reservationRoomId ?? null}::uuid is null or exists (
+            select 1 from reservation_rooms rr
+            where rr.id=${input.reservationRoomId ?? null}::uuid
+              and rr.property_id=f.property_id and rr.reservation_id=f.reservation_id
+          ))
         order by f.created_at limit 1 for update of f
       `;
       if (!context) throw new Error("The folio or charge type is unavailable.");
@@ -98,7 +102,7 @@ async function handlePOST(request: Request) {
         ) values (
           ${session.propertyId}::uuid, ${context.folioId}::uuid,
           ${input.reservationRoomId ?? null}::uuid, ${context.typeName}, ${input.description},
-          ${serviceDate}::date, ${input.amountCents}, false, 'posted'
+          ${serviceDate}::date, ${input.amountCents}, ${context.taxable && !context.taxExempt}, 'posted'
         ) returning id
       `;
       createdIds.push(created.id);

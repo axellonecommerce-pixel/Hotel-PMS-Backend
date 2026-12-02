@@ -150,6 +150,7 @@ async function placeBooking(tx: TransactionSql, motel: Motel, booking: EmailBook
         roomCount: booking.rooms,
         roomNumbers: [],
         additionalRooms: [],
+        nightlyExtras: [],
         checkInDate: booking.checkIn!,
         checkoutDate: booking.checkout!,
         adults: booking.adults,

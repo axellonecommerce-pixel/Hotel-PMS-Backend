@@ -18,7 +18,7 @@ async function routeGET(request: Request) {
     if (!parsed.success) return Response.json({ error: "A valid revenue date range is required." }, { status: 400 });
     if (!hasProductionDatabase()) return Response.json({ records: [] });
     const sql = productionSql();
-    const [rows, paymentBreakdown, reservationSources, dailyPayments, soldRevenue] = await Promise.all([
+    const [rows, paymentBreakdown, reservationSources, dailyPayments, soldRevenue, channelCommission] = await Promise.all([
       sql<Array<{ date: string; roomRevenueCents: number; taxCents: number; miscellaneousRevenueCents: number }>>`
       select business_date::text as date,
         coalesce(sum(credit_cents-debit_cents) filter (where account='Room Revenue'),0)::int as "roomRevenueCents",
@@ -30,13 +30,23 @@ async function routeGET(request: Request) {
       group by business_date order by business_date desc
       `,
       sql<Array<{ label: string; cents: number; count: number }>>`
-        select initcap(coalesce(nullif(replace(p.method,'_',' '),''),'Other')) as label,
-          coalesce(sum(p.amount_cents - coalesce((select sum(r.amount_cents) from refunds r where r.payment_id=p.id),0)),0)::int as cents,
-          count(*)::int as count
-        from payments p
-        where p.property_id=${session.propertyId}::uuid and p.method not in ('BAD DEBT','OTA COMMISSION','DIRECT BILL')
-          and p.effective_date between ${parsed.data.start}::date and ${parsed.data.end}::date
-        group by p.method order by cents desc,label
+        select initcap(coalesce(nullif(replace(x.method,'_',' '),''),'Other')) as label,
+          coalesce(sum(x.cents),0)::int as cents,
+          count(distinct x.payment_id)::int as count
+        from (
+          select p.id as payment_id,p.method,p.amount_cents as cents
+          from payments p
+          where p.property_id=${session.propertyId}::uuid
+            and upper(trim(p.method)) not in ('BAD DEBT','OTA COMMISSION')
+            and p.effective_date between ${parsed.data.start}::date and ${parsed.data.end}::date
+          union all
+          select p.id,p.method,-rf.amount_cents
+          from refunds rf join payments p on p.id=rf.payment_id
+          where rf.property_id=${session.propertyId}::uuid
+            and upper(trim(p.method)) not in ('BAD DEBT','OTA COMMISSION')
+            and rf.effective_date between ${parsed.data.start}::date and ${parsed.data.end}::date
+        ) x
+        group by x.method order by cents desc,label
       `,
       sql<Array<{ label: string; cents: number; count: number }>>`
         -- Room revenue earned in the range, by source: posted room rent dated
@@ -62,15 +72,23 @@ async function routeGET(request: Request) {
           coalesce(sum(x.cents) filter (where x.kind='direct'),0)::int as "directBillCents",
           coalesce(sum(x.cents) filter (where x.kind='other'),0)::int as "otherPaymentCents"
         from (
-          select p.effective_date::text as date,
-            p.amount_cents - coalesce((select sum(r.amount_cents) from refunds r where r.payment_id=p.id),0) as cents,
+          select p.effective_date::text as date,p.amount_cents as cents,
             case when upper(p.method) like 'CASH%' then 'cash'
               when upper(p.method) like '%DIRECT%' or p.company_id is not null then 'direct'
               when upper(p.method) ~ '(CREDIT|DEBIT|CARD|VISA|MASTER|AMEX|DISCOVER)' then 'credit'
               else 'other' end as kind
           from payments p
-          where p.property_id=${session.propertyId}::uuid and upper(p.method) not in ('BAD DEBT','OTA COMMISSION')
+          where p.property_id=${session.propertyId}::uuid and upper(trim(p.method)) not in ('BAD DEBT','OTA COMMISSION')
             and p.effective_date between ${parsed.data.start}::date and ${parsed.data.end}::date
+          union all
+          select rf.effective_date::text,-rf.amount_cents,
+            case when upper(p.method) like 'CASH%' then 'cash'
+              when upper(p.method) like '%DIRECT%' or p.company_id is not null then 'direct'
+              when upper(p.method) ~ '(CREDIT|DEBIT|CARD|VISA|MASTER|AMEX|DISCOVER)' then 'credit'
+              else 'other' end
+          from refunds rf join payments p on p.id=rf.payment_id
+          where rf.property_id=${session.propertyId}::uuid and upper(trim(p.method)) not in ('BAD DEBT','OTA COMMISSION')
+            and rf.effective_date between ${parsed.data.start}::date and ${parsed.data.end}::date
         ) x group by x.date
       `,
       // Room revenue of the rooms counted as sold (in house + charged
@@ -79,6 +97,28 @@ async function routeGET(request: Request) {
       sql<Array<{ date: string; cents: number }>>`
         select day::date::text as date, ${soldRoomRevenueSql(sql, session.propertyId)} as cents
         from generate_series(${parsed.data.start}::date,${parsed.data.end}::date,'1 day'::interval) as days(day)
+      `,
+      sql<Array<{ id: string; channel: string; reservations: number; grossRoomRevenueCents: number; commissionCents: number; netRoomRevenueCents: number }>>`
+        -- Hotel-industry production view: occupied/posted room nights in the
+        -- selected service dates, not arrival-date whole-stay estimates.
+        with per_reservation as (
+          select r.id as reservation_id,coalesce(bs.id::text,'direct') as id,
+            coalesce(nullif(bs.name,''),'Direct') as channel,
+            count(distinct c.reservation_room_id)::int as rooms,
+            sum(c.amount_cents)::int as range_revenue,
+            greatest((select coalesce(sum(all_c.amount_cents),0) from charges all_c join folios all_f on all_f.id=all_c.folio_id where all_f.reservation_id=r.id and all_c.type='Room Rent' and all_c.status='posted'),1)::int as stay_revenue,
+            coalesce((select sum(le.debit_cents-le.credit_cents) from ledger_entries le where le.property_id=r.property_id and le.resource_type='ota-commission' and le.resource_id=r.id and le.account='OTA Commission Expense'),0)::int as booked_commission
+          from charges c join folios f on f.id=c.folio_id join reservations r on r.id=f.reservation_id
+          left join booking_sources bs on bs.id=r.booking_source_id
+          where c.property_id=${session.propertyId}::uuid and c.type='Room Rent' and c.status='posted'
+            and c.service_date between ${parsed.data.start}::date and ${parsed.data.end}::date
+          group by r.id,r.property_id,bs.id,bs.name
+        ), allocated as (
+          select *,round(booked_commission * range_revenue::numeric / stay_revenue)::int as range_commission from per_reservation
+        )
+        select id,channel,sum(rooms)::int as reservations,sum(range_revenue)::int as "grossRoomRevenueCents",
+          sum(range_commission)::int as "commissionCents",sum(range_revenue-range_commission)::int as "netRoomRevenueCents"
+        from allocated group by id,channel order by "grossRoomRevenueCents" desc,channel
       `,
     ]);
     const soldByDate = new Map(soldRevenue.map((day) => [day.date, day.cents]));
@@ -91,7 +131,7 @@ async function routeGET(request: Request) {
       const day = byDate.get(record.date);
       return { ...record, soldRoomRevenueCents: soldByDate.get(record.date) ?? 0, cashCents: day?.cashCents ?? 0, creditCents: day?.creditCents ?? 0, directBillCents: day?.directBillCents ?? 0, otherPaymentCents: day?.otherPaymentCents ?? 0 };
     });
-    return Response.json({ records, paymentBreakdown, reservationSources, soldRoomRevenueCents: soldRevenue.reduce((sum, day) => sum + day.cents, 0) });
+    return Response.json({ records, paymentBreakdown, reservationSources, channelCommission, soldRoomRevenueCents: soldRevenue.reduce((sum, day) => sum + day.cents, 0) });
   } catch (error) { return propertyAccessResponse(error); }
 }
 

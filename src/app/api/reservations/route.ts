@@ -256,7 +256,13 @@ const payloadSchema = z.object({
     roomNumbers: z.array(z.string().trim().min(1)).default([]),
     baseNightlyRatesCents: z.array(z.number().int().nonnegative()).min(1),
     nightlyRatesCents: z.array(z.number().int().nonnegative()).min(1),
-  })).max(10).default([]),
+  })).max(49).default([]),
+  nightlyExtras: z.array(z.object({
+    chargeTypeName: z.string().trim().min(1).max(200),
+    amountCents: z.number().int().positive().max(100_000_000),
+    /** Null posts to the shared folio; otherwise this is the room's zero-based order. */
+    roomIndex: z.number().int().nonnegative().max(49).nullable(),
+  })).max(100).default([]),
   dnrOverrideReason: z.string().trim().optional(),
   checkInDate: z.string().min(1),
   checkoutDate: z.string().min(1),
@@ -342,7 +348,10 @@ async function productionRoomTypeForSettingsId(tx: TransactionSql, propertyId: s
   }
   const configuredRooms = settings?.rooms?.filter((room) => room.roomTypeId === configuredType.id) ?? [];
   for (const room of configuredRooms) {
-    await tx`insert into rooms (property_id,room_type_id,number,floor,section,cleanliness_status,service_status,smoking_allowed,active,map_data) values (${propertyId}::uuid,${roomType.id}::uuid,${room.number},${String(room.floor ?? 1)},${room.buildingId || null},${room.housekeepingStatus || 'clean'},${room.serviceStatus === 'non-rentable' ? 'non-rentable' : 'rentable'},${Boolean(room.smokingAllowed)},true,${tx.json({ mapColumn: room.mapColumn, mapRow: room.mapRow, mapWidth: room.mapWidth, mapHeight: room.mapHeight })}) on conflict (property_id,number) do update set room_type_id=excluded.room_type_id,floor=excluded.floor,section=excluded.section,cleanliness_status=excluded.cleanliness_status,service_status=excluded.service_status,smoking_allowed=excluded.smoking_allowed,map_data=excluded.map_data,updated_at=now()`;
+    // Settings describe the room, but cleanliness and service status are live
+    // operational state. Creating a reservation must never turn a dirty room
+    // clean or reopen a room that maintenance has blocked.
+    await tx`insert into rooms (property_id,room_type_id,number,floor,section,cleanliness_status,service_status,smoking_allowed,active,map_data) values (${propertyId}::uuid,${roomType.id}::uuid,${room.number},${String(room.floor ?? 1)},${room.buildingId || null},${room.housekeepingStatus || 'clean'},${room.serviceStatus === 'non-rentable' ? 'non-rentable' : 'rentable'},${Boolean(room.smokingAllowed)},true,${tx.json({ mapColumn: room.mapColumn, mapRow: room.mapRow, mapWidth: room.mapWidth, mapHeight: room.mapHeight })}) on conflict (property_id,number) do update set room_type_id=excluded.room_type_id,floor=excluded.floor,section=excluded.section,smoking_allowed=excluded.smoking_allowed,map_data=excluded.map_data,updated_at=now()`;
   }
   return roomType;
 }
@@ -484,7 +493,7 @@ async function checkRoomLine(tx: TransactionSql, session: PropertySession, paylo
   if (serverNightlyRatesCents.some((rate, index) => rate !== line.nightlyRatesCents[index])) {
     throw new ReservationRequestError("Promotion pricing changed. Review the nightly rates and try again.", 409);
   }
-  return { roomType, selectedRooms: selectedRooms as Array<{ id: string; number: string }>, promotions };
+  return { roomType, selectedRooms: selectedRooms as Array<{ id: string; number: string }>, promotions, availableCount: roomsForType.length - unassigned.count, inventory };
 }
 
 /**
@@ -498,9 +507,24 @@ export async function createProductionReservationTransaction(tx: TransactionSql,
   const dayUse = payload.checkoutDate === payload.checkInDate;
   const stayNights = Math.round((new Date(`${payload.checkoutDate}T12:00:00Z`).getTime() - new Date(`${payload.checkInDate}T12:00:00Z`).getTime()) / 86_400_000);
   const lines: RoomLine[] = [{ roomTypeId: payload.roomTypeId, roomCount: payload.roomCount, roomNumbers: payload.roomNumbers, baseNightlyRatesCents: payload.baseNightlyRatesCents, nightlyRatesCents: payload.nightlyRatesCents }, ...payload.additionalRooms];
-  if (new Set(lines.map((line) => line.roomTypeId)).size !== lines.length) throw new ReservationRequestError("List each room type once; set its number of rooms instead.");
+  // Lines represent individual rooms, not unique room types. Two rooms of
+  // the same type may have different assigned numbers and nightly prices.
   const checkedLines = [];
   for (const [index, line] of lines.entries()) checkedLines.push({ ...line, ...(await checkRoomLine(tx, session, payload, line, index === 0, options.alreadySold)) });
+  const assignedRoomIds = checkedLines.flatMap((line) => line.selectedRooms.map((room) => room.id));
+  if (new Set(assignedRoomIds).size !== assignedRoomIds.length) throw new ReservationRequestError("Select each room number only once in the group.", 409);
+  const requestedByType = new Map<string, number>();
+  for (const line of checkedLines) requestedByType.set(line.roomType.id, (requestedByType.get(line.roomType.id) ?? 0) + line.roomCount);
+  for (const [roomTypeId, requested] of requestedByType) {
+    const matchingLine = checkedLines.find((line) => line.roomType.id === roomTypeId);
+    const available = matchingLine?.availableCount ?? 0;
+    if (requested > available) throw new ReservationRequestError(`Only ${available} room${available === 1 ? " is" : "s are"} available in one of the selected room types.`, 409);
+    for (const [date, day] of matchingLine?.inventory ?? []) {
+      if (!options.alreadySold && day.sellLimit !== null && day.sold + requested > day.sellLimit) {
+        throw new ReservationRequestError(`Only ${Math.max(0, day.sellLimit - day.sold)} room(s) of this type can be sold on ${date}.`, 409);
+      }
+    }
+  }
   const { roomType } = checkedLines[0];
   const totalRoomCount = lines.reduce((sum, line) => sum + line.roomCount, 0);
   if (payload.companyId) {
@@ -649,6 +673,34 @@ export async function createProductionReservationTransaction(tx: TransactionSql,
       }
     }
   }
+  let extraChargeCents = 0;
+  let extraTaxCents = 0;
+  for (const extra of payload.nightlyExtras) {
+    const targetRoom = extra.roomIndex === null ? null : reservationRoomsCreated[extra.roomIndex];
+    if (extra.roomIndex !== null && !targetRoom) throw new ReservationRequestError("Choose a room in this group for every room-specific nightly charge.", 409);
+    const [definition] = await tx<Array<{ id: string; name: string; revenueCategory: string; taxable: boolean }>>`
+      select id,name,revenue_category as "revenueCategory",taxable
+      from charge_types where property_id=${session.propertyId}::uuid and name=${extra.chargeTypeName} and active=true
+      for update
+    `;
+    if (!definition || /room rent/i.test(definition.name)) throw new ReservationRequestError("Choose an active extra charge type.", 409);
+    for (let night = 0; night < nights; night += 1) {
+      const serviceDate = addDays(payload.checkInDate, night);
+      const description = `${definition.name}${targetRoom ? ` · room ${targetRoom.label}` : totalRoomCount > 1 ? " · group" : ""}`;
+      const [charge] = await tx<Array<{ id: string }>>`
+        insert into charges (property_id,folio_id,reservation_room_id,type,description,service_date,amount_cents,taxable,status)
+        values (${session.propertyId}::uuid,${primaryFolioId}::uuid,${targetRoom?.id ?? null}::uuid,${definition.name},${description},${serviceDate}::date,${extra.amountCents},${definition.taxable && !payload.taxExempt},'posted')
+        returning id
+      `;
+      const tax = definition.taxable && !payload.taxExempt ? calculateTaxCents(extra.amountCents, payload.taxRatePercentage / 100) : 0;
+      if (tax > 0) await tx`insert into charge_taxes (property_id,charge_id,name,rate_basis_points,amount_cents) values (${session.propertyId}::uuid,${charge.id}::uuid,'Tax',${Math.round(payload.taxRatePercentage * 100)},${tax})`;
+      const revenueAccount = /room/i.test(definition.revenueCategory) ? "Room Revenue" : `Revenue:${definition.name}`;
+      await postProductionLedger(tx, { propertyId: session.propertyId, businessDate: serviceDate, resourceType: "charge", resourceId: charge.id, description, debitAccount: "Guest Receivable", creditAccount: revenueAccount, amountCents: extra.amountCents });
+      if (tax > 0) await postProductionLedger(tx, { propertyId: session.propertyId, businessDate: serviceDate, resourceType: "charge-tax", resourceId: charge.id, description: `${description} tax`, debitAccount: "Guest Receivable", creditAccount: "Tax Payable", amountCents: tax });
+      extraChargeCents += extra.amountCents;
+      extraTaxCents += tax;
+    }
+  }
   const roomRentCents = checkedLines.reduce((sum, line) => sum + line.nightlyRatesCents.reduce((nightSum, rate) => nightSum + rate, 0) * line.roomCount, 0);
   // The same per-night rounding as the posted charge taxes.
   const taxCents = payload.taxExempt ? 0 : checkedLines.reduce((sum, line) => sum + line.nightlyRatesCents.reduce((nightSum, rate) => nightSum + calculateTaxCents(rate, payload.taxRatePercentage / 100), 0) * line.roomCount, 0);
@@ -673,7 +725,7 @@ export async function createProductionReservationTransaction(tx: TransactionSql,
     businessDate: payload.checkInDate,
     reason: "Booking commission",
   });
-  const totalCents = roomRentCents + taxCents;
+  const totalCents = roomRentCents + taxCents + extraChargeCents + extraTaxCents;
   const typeNames = await tx<Array<{ id: string; name: string }>>`select id,name from room_types where id in ${tx(checkedLines.map((line) => line.roomType.id))}`;
   const allSelected = checkedLines.flatMap((line) => line.selectedRooms);
   const roomLabel = allSelected.length ? `Room ${allSelected.map((room) => room.number).join(", ")}` : "room unassigned";
@@ -681,7 +733,7 @@ export async function createProductionReservationTransaction(tx: TransactionSql,
   await logReservationActivity(tx, session, reservation.id, "Reservation", `Reservation created · ${confirmationNumber} · ${payload.firstName} ${payload.lastName} · ${payload.checkInDate} → ${payload.checkoutDate}${dayUse ? " (day use)" : ""} · ${typeLabel}, ${roomLabel} · ${payload.rateCode} · ${bookingSource.name} · total ${money(totalCents)}${payload.companyId ? " · direct bill" : ""}${payload.taxExempt ? " · tax exempt" : ""}`);
   if (commissionCents > 0) await logReservationActivity(tx, session, reservation.id, "Commission", `OTA commission ${money(commissionCents)} (${commissionCents === ota.commissionCents ? `${bookingSource.commissionBasisPoints / 100}%` : "entered from OTA"}) · ${otaPaymentStatus ?? "payable by hotel"}`);
   if (identity?.guestStatus === "do_not_rent" && payload.dnrOverrideReason) await logReservationActivity(tx, session, reservation.id, "Guest", `Do Not Rent override approved: ${payload.dnrOverrideReason}`);
-  return { guestId, reservationId: reservation.id, groupReservation: totalRoomCount > 1, roomRateCents: payload.nightlyRatesCents[0] ?? roomType.baseRateCents, roomRentCents, taxCents, commissionCents, otaNetCents: ota.grossCents - commissionCents, otaPaymentStatus, totalCents, balanceCents: ota.commissionDeducted && commissionCents > 0 ? totalCents - commissionCents : totalCents, version: 1 };
+  return { guestId, reservationId: reservation.id, reservationRooms: reservationRoomsCreated.map((room) => ({ id: room.id })), groupReservation: totalRoomCount > 1, roomRateCents: payload.nightlyRatesCents[0] ?? roomType.baseRateCents, roomRentCents, taxCents, commissionCents, otaNetCents: ota.grossCents - commissionCents, otaPaymentStatus, totalCents, balanceCents: ota.commissionDeducted && commissionCents > 0 ? totalCents - commissionCents : totalCents, version: 1 };
 }
 
 async function routePOST(request: Request) {
@@ -1183,6 +1235,23 @@ async function updateProductionReservation(
         // Never mark the stay checked in while none of its rooms are.
         if (!toCheckIn.length && !rooms.some((room) => room.status === "checked_in")) throw new ReservationRequestError("No room on this reservation could be checked in. Reload the reservation and try again.", 409);
         if (toCheckIn.length) {
+          const [blockedRoom] = await tx<Array<{ number: string }>>`
+            select room.number from rooms room
+            where room.id in ${tx(toCheckIn.map((item) => item.roomId!))}
+              and room.property_id=${session.propertyId}::uuid
+              and (
+                room.active=false or room.service_status<>'rentable'
+                or exists (
+                  select 1 from maintenance_orders mo
+                  where mo.room_id=room.id and mo.rentable=false
+                    and mo.status not in ('completed','resolved','cancelled')
+                    and mo.block_from < greatest(${current.departureDate}::date,${current.arrivalDate}::date + 1)
+                    and mo.block_to >= ${current.arrivalDate}::date
+                )
+              )
+            order by room.number limit 1 for update of room
+          `;
+          if (blockedRoom) throw new ReservationRequestError(`Room ${blockedRoom.number} is blocked and cannot be checked in. Assign another room.`, 409);
           await tx`
             update reservation_rooms set status='checked_in',checked_in_at=now(),updated_at=now()
             where id in ${tx(toCheckIn.map((room) => room.id))} and property_id=${session.propertyId}::uuid

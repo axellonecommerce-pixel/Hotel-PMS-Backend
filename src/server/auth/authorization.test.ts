@@ -12,6 +12,7 @@ describe("role authorization", () => {
   test("front desk has operations access but cannot manage employees or backups", () => {
     expect(hasPermission("front_desk", "housekeeping.manage")).toBe(true);
     expect(hasPermission("front_desk", "payments.manage")).toBe(true);
+    expect(hasPermission("front_desk", "loyalty.manage")).toBe(true);
     expect(hasPermission("front_desk", "employees.manage")).toBe(false);
     expect(hasPermission("front_desk", "backups.manage")).toBe(false);
   });

@@ -93,7 +93,7 @@ async function details(propertyId: string, guestId: string) {
 
 async function routeGET(request: Request) {
   try {
-    const session = await requirePropertySession(request, "guests.manage");
+    const session = await requirePropertySession(request, "loyalty.manage");
     const guestId = new URL(request.url).searchParams.get("guestId");
     if (!guestId || !z.string().uuid().safeParse(guestId).success) return Response.json({ error: "Choose a guest." }, { status: 400 });
     const membership = await details(session.propertyId, guestId);
@@ -103,7 +103,7 @@ async function routeGET(request: Request) {
 
 async function routePOST(request: Request) {
   try {
-    const session = await requirePropertySession(request, "guests.manage");
+    const session = await requirePropertySession(request, "loyalty.manage");
     const parsed = bodySchema.safeParse(await request.json().catch(() => ({})));
     if (!parsed.success) return Response.json({ error: parsed.error.issues[0]?.message ?? "Loyalty change is invalid." }, { status: 400 });
     const input = parsed.data;

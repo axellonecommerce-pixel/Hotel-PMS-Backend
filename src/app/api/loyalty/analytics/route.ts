@@ -4,7 +4,7 @@ import { withRequestContext } from "@/server/db/request-context";
 
 async function routeGET(request: Request) {
   try {
-    const session = await requirePropertySession(request, "guests.manage");
+    const session = await requirePropertySession(request, "loyalty.manage");
     const sql = productionSql();
     const [summary] = await sql<Array<Record<string, unknown>>>`
       select
