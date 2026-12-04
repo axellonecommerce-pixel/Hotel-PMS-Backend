@@ -558,11 +558,16 @@ async function handlePATCH(request: Request) {
       const paymentMethod = paid ? input.paymentMethod ?? current.paymentMethod ?? "Cash" : null;
       const paidOn = paid ? input.paidOn ?? current.paidOn ?? await propertyBusinessDate(tx, session.propertyId) : null;
       const description = { ...meta, adjustmentCents: input.adjustmentCents ?? meta.adjustmentCents ?? 0, status };
-      const cashSource: CashSource | null = paid && paymentMethod === "Cash" ? input.cashSource ?? current.cashSource ?? null : null;
-      if (paid && paymentMethod === "Cash" && !cashSource) return "source" as const;
-      // Check and direct deposit pay comes out of a bank account (the default when not chosen).
-      const bankAccount = paid && isBankMethod(paymentMethod) ? await bankAccountFor(tx, session.propertyId, input.bankAccountId ?? current.bankAccountId) : null;
       const amountCents = current.grossPayCents + (description.adjustmentCents ?? 0);
+      const handedCents = paid ? Math.min(amountCents, input.paidAmountCents ?? amountCents) : 0;
+      // A payroll fully covered by an earlier employee advance still needs to
+      // be closed, but no cash moves today. Do not require a drawer/safe (or a
+      // bank account) for a zero-dollar settlement.
+      const cashSource: CashSource | null = paid && handedCents > 0 && paymentMethod === "Cash" ? input.cashSource ?? current.cashSource ?? null : null;
+      if (paid && handedCents > 0 && paymentMethod === "Cash" && !cashSource) return "source" as const;
+      // Check and direct deposit pay comes out of a bank account only when
+      // money is actually handed over now.
+      const bankAccount = paid && handedCents > 0 && isBankMethod(paymentMethod) ? await bankAccountFor(tx, session.propertyId, input.bankAccountId ?? current.bankAccountId) : null;
       const oldAmountCents = current.grossPayCents + (meta.adjustmentCents ?? 0);
       // Money only moves when what was paid changes: paid or not, how, from where, or how much.
       // A wage paid in cash before cash sources existed has no source; naming
@@ -594,7 +599,6 @@ async function handlePATCH(request: Request) {
         where id=${input.id}::uuid and property_id=${session.propertyId}::uuid
       `;
       if (moneyChanged && paid && amountCents > 0) {
-        const handedCents = Math.min(amountCents, input.paidAmountCents ?? amountCents);
         const source = cashSource ?? (bankAccount ? "bank" as const : null);
         if (source) await payOut(tx, {
           propertyId: session.propertyId, authUserId: session.authUserId, source, bankAccount, amountCents: handedCents,
