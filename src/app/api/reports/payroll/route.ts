@@ -7,7 +7,11 @@ import { withRequestContext } from "@/server/db/request-context";
 const querySchema = z.object({
   startDate: z.string().regex(/^\d{4}-\d{2}-\d{2}$/),
   endDate: z.string().regex(/^\d{4}-\d{2}-\d{2}$/),
+  view: z.enum(["payroll", "employee-payroll-reconciliation"]).optional().default("payroll"),
 });
+
+type StoredAdvance = { id?: string; date?: string; amountCents?: number; repayments?: Array<{ entryId?: string; cents?: number; date?: string }> };
+type StoredEmployee = { name?: string; advances?: StoredAdvance[] };
 
 /** Read-only payroll history. Payroll calculation and approval remain in Payroll. */
 async function routeGET(request: Request) {
@@ -38,6 +42,43 @@ async function routeGET(request: Request) {
     const finalCents = (record: (typeof records)[number]) => record.grossCents + record.adjustmentCents;
     const sumOf = (list: ReadonlyArray<(typeof records)[number]>, value: (record: (typeof records)[number]) => number) => list.reduce((sum, record) => sum + value(record), 0);
     const paid = records.filter((record) => record.paid);
+    if (input.data.view === "employee-payroll-reconciliation") {
+      const [settingsRow] = await productionSql()<Array<{ value: { employees?: StoredEmployee[] } | string }>>`
+        select value from property_settings where property_id=${session.propertyId}::uuid and key='application_settings'
+      `;
+      const settings = typeof settingsRow?.value === "string" ? JSON.parse(settingsRow.value) as { employees?: StoredEmployee[] } : settingsRow?.value;
+      const savedEmployees = Array.isArray(settings?.employees) ? settings.employees : [];
+      const employeeNames = new Set([...records.map((record) => record.employee), ...savedEmployees.map((employee) => employee.name ?? "").filter(Boolean)]);
+      const rows = [...employeeNames].sort().map((employee, index) => {
+        const employeeRecords = records.filter((record) => record.employee === employee);
+        const advances = savedEmployees.find((item) => item.name?.trim().toLowerCase() === employee.trim().toLowerCase())?.advances ?? [];
+        const advancesIssued = advances.filter((advance) => (advance.date ?? "") >= input.data.startDate && (advance.date ?? "") <= input.data.endDate).reduce((sum, advance) => sum + Math.max(0, advance.amountCents ?? 0), 0);
+        const advancesApplied = advances.reduce((sum, advance) => sum + (advance.repayments ?? []).filter((repayment) => (repayment.date ?? "") >= input.data.startDate && (repayment.date ?? "") <= input.data.endDate).reduce((total, repayment) => total + Math.max(0, repayment.cents ?? 0), 0), 0);
+        const advanceBalance = advances.filter((advance) => (advance.date ?? "") <= input.data.endDate).reduce((sum, advance) => sum + Math.max(0, (advance.amountCents ?? 0) - (advance.repayments ?? []).filter((repayment) => (repayment.date ?? "") <= input.data.endDate).reduce((total, repayment) => total + Math.max(0, repayment.cents ?? 0), 0)), 0);
+        const earned = sumOf(employeeRecords, finalCents);
+        const payrollSettled = sumOf(employeeRecords.filter((record) => record.paid), finalCents);
+        const wagesOutstanding = sumOf(employeeRecords.filter((record) => !record.paid), finalCents);
+        const netCashDue = Math.max(0, wagesOutstanding - advanceBalance);
+        return { id: `employee-${index}`, employee, hours: sumOf(employeeRecords, (record) => record.minutes) / 60, earned, payrollSettled, advancesIssued, advancesApplied, advanceBalance, wagesOutstanding, netCashDue, status: netCashDue > 0 ? "Payment due" : advanceBalance > 0 ? "Advance carried forward" : wagesOutstanding > 0 ? "Covered by advance" : "Reconciled" };
+      });
+      const total = (key: "earned" | "payrollSettled" | "advancesIssued" | "advancesApplied" | "advanceBalance" | "wagesOutstanding" | "netCashDue") => rows.reduce((sum, row) => sum + row[key], 0);
+      return Response.json({ report: {
+        metrics: [
+          { label: "Earned Wages", value: total("earned"), format: "money" },
+          { label: "Payroll Settled", value: total("payrollSettled"), format: "money" },
+          { label: "Open Advance Balance", value: total("advanceBalance"), format: "money" },
+          { label: "Net Cash Due", value: total("netCashDue"), format: "money" },
+        ],
+        columns: [
+          { key: "employee", label: "Employee" }, { key: "hours", label: "Hours", format: "hours", align: "right" },
+          { key: "earned", label: "Earned Wages", format: "money", align: "right" }, { key: "payrollSettled", label: "Payroll Settled", format: "money", align: "right" },
+          { key: "advancesIssued", label: "Advances Issued", format: "money", align: "right" }, { key: "advancesApplied", label: "Advances Applied", format: "money", align: "right" },
+          { key: "advanceBalance", label: "Advance Balance", format: "money", align: "right" }, { key: "wagesOutstanding", label: "Wages Outstanding", format: "money", align: "right" },
+          { key: "netCashDue", label: "Net Cash Due", format: "money", align: "right" }, { key: "status", label: "Reconciliation Status", format: "status" },
+        ], rows,
+        note: "Earned Wages = final payroll before estimated withholding. Payroll Settled = pay periods marked Paid. Advance Balance = advances issued through the report end date minus repayments applied through that date. Net Cash Due = Wages Outstanding minus available Advance Balance, never below $0. Export this report with the payroll register and employee-hours report for the full audit trail.",
+      } });
+    }
     return Response.json({ report: {
       metrics: [
         { label: "Final Payroll", value: sumOf(records, finalCents), format: "money" },
