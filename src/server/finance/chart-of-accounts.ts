@@ -8,7 +8,7 @@ export function accountType(account: string): AccountType {
   if (account === "Room Revenue" || account.startsWith("Revenue:")) return "Revenue";
   if (account.startsWith("Expense:") || ["Payroll Expense", "Paid Outs", "OTA Commission Expense", "Bad Debt Expense", "Card Processing Fees", "Bank Fees & Adjustments", "Cash Over/Short"].includes(account)) return "Expense";
   if (["Owner's Equity", "Owner's Draw", "Opening Balance Equity"].includes(account)) return "Equity";
-  if (["Tax Payable", "Commission Payable", "Security Deposits Held", "Accounts Payable", "Credit Card Payable", "Payroll Withholding & Advances"].includes(account)) return "Liability";
+  if (["Tax Payable", "Commission Payable", "Security Deposits Held", "Accounts Payable", "Credit Card Payable", "Payroll Withholding & Advances", "Payroll Withholding Payable", "Payroll Deductions Payable"].includes(account)) return "Liability";
   return "Asset";
 }
 

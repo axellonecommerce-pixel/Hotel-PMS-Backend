@@ -1,3 +1,4 @@
+import { sql } from "drizzle-orm";
 import {
   boolean,
   date,
@@ -714,6 +715,17 @@ export const payPeriods = pgTable("pay_periods", {
   createdAt: createdAt(),
 }, (table) => [uniqueIndex("pay_period_property_dates").on(table.propertyId, table.startsOn, table.endsOn)]);
 
+export const payrollRuns = pgTable("payroll_runs", {
+  id: id(), propertyId: propertyId(), payPeriodId: uuid("pay_period_id").references(() => payPeriods.id),
+  runType: text("run_type").notNull().default("regular"), status: text("status").notNull().default("draft"),
+  startsOn: date("starts_on").notNull(), endsOn: date("ends_on").notNull(), payDate: date("pay_date").notNull(),
+  name: text("name"), notes: text("notes"), version: integer("version").notNull().default(1),
+  sourceRunId: uuid("source_run_id"), finalSnapshot: jsonb("final_snapshot"),
+  approvedAt: timestamp("approved_at", { withTimezone: true }), approvedByAuthUserId: uuid("approved_by_auth_user_id"),
+  finalizedAt: timestamp("finalized_at", { withTimezone: true }), finalizedByAuthUserId: uuid("finalized_by_auth_user_id"),
+  createdAt: createdAt(), updatedAt: updatedAt(),
+}, (table) => [index("payroll_runs_property_dates").on(table.propertyId, table.startsOn), index("payroll_runs_property_status").on(table.propertyId, table.status, table.payDate)]);
+
 export const payrollEntries = pgTable("payroll_entries", {
   id: id(),
   propertyId: propertyId(),
@@ -729,9 +741,44 @@ export const payrollEntries = pgTable("payroll_entries", {
   paid: boolean("paid").notNull().default(false),
   paidOn: date("paid_on"),
   paymentMethod: text("payment_method"),
+  payrollRunId: uuid("payroll_run_id").references(() => payrollRuns.id),
+  withholdingCents: integer("withholding_cents").notNull().default(0), deductionCents: integer("deduction_cents").notNull().default(0),
+  advanceAppliedCents: integer("advance_applied_cents").notNull().default(0), netPayCents: integer("net_pay_cents"), version: integer("version").notNull().default(1),
   createdAt: createdAt(),
   updatedAt: updatedAt(),
-}, (table) => [uniqueIndex("payroll_entry_period_employee").on(table.payPeriodId, table.employeeId)]);
+}, (table) => [
+  uniqueIndex("payroll_entry_legacy_period_employee").on(table.payPeriodId, table.employeeId).where(sql`${table.payrollRunId} is null`),
+  uniqueIndex("payroll_entry_run_employee").on(table.payrollRunId, table.employeeId).where(sql`${table.payrollRunId} is not null`),
+]);
+
+export const employeeAdvances = pgTable("employee_advances", {
+  id: id(), propertyId: propertyId(), employeeId: uuid("employee_id").notNull().references(() => employees.id),
+  advanceType: text("advance_type").notNull().default("advance"), issuedOn: date("issued_on").notNull(), amountCents: integer("amount_cents").notNull(),
+  paymentMethod: text("payment_method").notNull(), cashSource: text("cash_source"), bankAccountId: uuid("bank_account_id"),
+  allocationStrategy: text("allocation_strategy").notNull().default("unallocated"), linkedEntryIds: uuid("linked_entry_ids").array().notNull().default([]), note: text("note"), status: text("status").notNull().default("open"),
+  legacySettingsId: text("legacy_settings_id"), createdByAuthUserId: uuid("created_by_auth_user_id"), createdAt: createdAt(), updatedAt: updatedAt(),
+}, (table) => [uniqueIndex("employee_advances_legacy").on(table.propertyId, table.legacySettingsId), index("employee_advances_employee_date").on(table.propertyId, table.employeeId, table.issuedOn)]);
+
+export const payrollAdvanceAllocations = pgTable("payroll_advance_allocations", {
+  id: id(), propertyId: propertyId(), advanceId: uuid("advance_id").notNull().references(() => employeeAdvances.id),
+  payrollEntryId: uuid("payroll_entry_id").references(() => payrollEntries.id), allocationType: text("allocation_type").notNull(),
+  allocationDate: date("allocation_date").notNull(), amountCents: integer("amount_cents").notNull(), note: text("note"),
+  reversesAllocationId: uuid("reverses_allocation_id"), createdByAuthUserId: uuid("created_by_auth_user_id"), createdAt: createdAt(),
+}, (table) => [index("payroll_advance_allocations_advance").on(table.advanceId, table.allocationDate), index("payroll_advance_allocations_entry").on(table.payrollEntryId)]);
+
+export const payrollPayments = pgTable("payroll_payments", {
+  id: id(), propertyId: propertyId(), payrollRunId: uuid("payroll_run_id").references(() => payrollRuns.id),
+  payrollEntryId: uuid("payroll_entry_id").notNull().references(() => payrollEntries.id), employeeId: uuid("employee_id").notNull().references(() => employees.id),
+  paymentDate: date("payment_date").notNull(), amountCents: integer("amount_cents").notNull(), paymentMethod: text("payment_method").notNull(),
+  cashSource: text("cash_source"), bankAccountId: uuid("bank_account_id"), status: text("status").notNull().default("completed"),
+  reversalOfId: uuid("reversal_of_id"), note: text("note"), createdByAuthUserId: uuid("created_by_auth_user_id"), createdAt: createdAt(),
+}, (table) => [index("payroll_payments_entry").on(table.payrollEntryId, table.paymentDate), index("payroll_payments_employee").on(table.propertyId, table.employeeId, table.paymentDate)]);
+
+export const payrollCorrections = pgTable("payroll_corrections", {
+  id: id(), propertyId: propertyId(), payrollRunId: uuid("payroll_run_id").references(() => payrollRuns.id), payrollEntryId: uuid("payroll_entry_id").references(() => payrollEntries.id),
+  correctionType: text("correction_type").notNull(), reason: text("reason").notNull(), cashReturnedCents: integer("cash_returned_cents").notNull().default(0),
+  correctedRunId: uuid("corrected_run_id").references(() => payrollRuns.id), createdByAuthUserId: uuid("created_by_auth_user_id"), createdAt: createdAt(),
+}, (table) => [index("payroll_corrections_run").on(table.propertyId, table.payrollRunId, table.createdAt)]);
 
 export const vendors = pgTable("vendors", {
   id: id(),

@@ -9,6 +9,7 @@ import { ShiftRequiredError } from "@/server/finance/shift-guard";
 import { grossPayCents, payForPeriod, splitWorkedMinutes, type PayChange, type WorkDay } from "@/server/payroll/pay-calculation";
 import { withIdempotency } from "@/server/http/idempotency";
 import { withRequestContext } from "@/server/db/request-context";
+import { payrollAmounts } from "@/server/payroll/control";
 
 const PAYROLL_PAYMENT_METHODS = ["Cash", "Check", "Direct deposit", "Other"] as const;
 const updateSchema = z.union([
@@ -34,6 +35,12 @@ const updateSchema = z.union([
     amountCents: z.number().int().min(1).max(10_000_000),
     paymentMethod: z.enum(PAYROLL_PAYMENT_METHODS), cashSource: z.enum(CASH_SOURCES).optional(),
     bankAccountId: z.string().uuid().optional(), note: z.string().trim().max(500).optional(),
+    advanceType: z.enum(["advance", "overpayment", "partial_pay"]).optional(), allocationStrategy: z.enum(["unallocated", "oldest", "linked"]).optional(), linkedEntryIds: z.array(z.string().uuid()).max(100).optional(),
+  }),
+  z.object({
+    action: z.literal("advance-repayment"), id: z.string().uuid(), employeeId: z.string().uuid(), date: z.string().regex(/^\d{4}-\d{2}-\d{2}$/),
+    amountCents: z.number().int().min(1).max(10_000_000), paymentMethod: z.enum(PAYROLL_PAYMENT_METHODS),
+    cashDestination: z.enum(CASH_SOURCES).optional(), bankAccountId: z.string().uuid().optional(), note: z.string().trim().max(500).optional(), advanceId: z.string().uuid().optional(),
   }),
   z.object({
     id: z.string().uuid(),
@@ -48,6 +55,9 @@ const updateSchema = z.union([
     // What was actually handed over (take-home: gross less withheld tax and
     // advances taken back). Defaults to the gross pay.
     paidAmountCents: z.number().int().min(0).max(10_000_000).optional(),
+    withholdingCents: z.number().int().min(0).max(10_000_000).optional(),
+    deductionCents: z.number().int().min(0).max(10_000_000).optional(),
+    advanceAppliedCents: z.number().int().min(0).max(10_000_000).optional(),
   }).strict(),
   // Pay setup: hourly (rate × clocked hours) or a fixed salary per pay period.
   z.object({
@@ -59,7 +69,7 @@ const updateSchema = z.union([
   }),
 ]);
 type StoredPayroll = { payroll?: { frequency?: string; weekStartDay?: number; payDay?: number }; property?: { state?: string }; employees?: Array<{ name?: string; payChanges?: PayChange[]; startDate?: string; payFrequency?: string; weekStartDay?: number; payDay?: number }> };
-const PAY_FREQUENCIES = ["Weekly", "Biweekly", "Semi-monthly", "Monthly"];
+const PAY_FREQUENCIES = ["Manual", "Weekly", "Biweekly", "Semi-monthly", "Monthly"];
 
 type ManualHours = { regularMinutes: number; overtimeMinutes: number; doubleTimeMinutes: number };
 type EntryMeta = { adjustmentCents?: number; status?: string; doubleTimeMinutes?: number; manualHours?: ManualHours; removed?: boolean };
@@ -247,7 +257,7 @@ async function recountPeriods(tx: Tx, propertyId: string, state: string, employe
     select ${propertyId}::uuid,x.period,x.employee,x.type,x.regular,x.overtime,x.rate,
       jsonb_build_object('adjustmentCents',0,'status','Pending','doubleTimeMinutes',x.double)::text,x.gross,false
     from jsonb_to_recordset(${tx.json(rows)}) as x(period uuid,employee uuid,type text,regular int,overtime int,double int,rate int,gross int)
-    on conflict (pay_period_id,employee_id) do update set calculation_type=excluded.calculation_type,regular_minutes=excluded.regular_minutes,
+    on conflict (pay_period_id,employee_id) where payroll_run_id is null do update set calculation_type=excluded.calculation_type,regular_minutes=excluded.regular_minutes,
       overtime_minutes=excluded.overtime_minutes,rate_cents=excluded.rate_cents,gross_pay_cents=excluded.gross_pay_cents,
       description=((case when payroll_entries.description ~ '^\s*\{' then payroll_entries.description else '{}' end)::jsonb || jsonb_build_object('doubleTimeMinutes',(excluded.description::jsonb)->'doubleTimeMinutes'))::text,
       updated_at=now()
@@ -271,7 +281,8 @@ async function routeGET(request: Request) {
       `;
       // The screen sends the schedule it shows, so a change applies before Settings finishes saving.
       const requested = params.get("frequency") ?? "";
-      const frequency = ["Weekly", "Biweekly", "Semi-monthly", "Monthly"].includes(requested) ? requested : configured?.value?.payroll?.frequency ?? "Semi-monthly";
+      const frequency = PAY_FREQUENCIES.includes(requested) ? requested : configured?.value?.payroll?.frequency ?? "Semi-monthly";
+      const manualPayroll = frequency === "Manual";
       // Overtime follows the state the property is registered in.
       const state = configured?.value?.property?.state || configured?.region || "";
       // Week start and pay day: the screen sends what it shows, like the frequency.
@@ -279,12 +290,12 @@ async function routeGET(request: Request) {
       const weekStart = paramDay("weekStart") ?? weekdayOf(configured?.value?.payroll?.weekStartDay) ?? 1;
       const payDay = params.has("payDay") ? paramDay("payDay") : weekdayOf(configured?.value?.payroll?.payDay);
       const today = await propertyBusinessDate(tx, session.propertyId);
-      const currentDates = datesForPeriod(today, frequency, weekStart);
-      const previousDates = datesForPeriod(shiftDate(currentDates.start, -1), frequency, weekStart);
+      const currentDates = manualPayroll ? range ?? { start: today, end: today } : datesForPeriod(today, frequency, weekStart);
+      const previousDates = manualPayroll ? currentDates : datesForPeriod(shiftDate(currentDates.start, -1), frequency, weekStart);
       const sameDates = (one: { start: string; end: string }, two: { start: string; end: string }) => one.start === two.start && one.end === two.end;
       // Staff can run payroll for any dates; This period / Last period show
       // each employee's own current or last period.
-      const mode = !range || sameDates(range, currentDates) ? "current" : sameDates(range, previousDates) ? "previous" : "custom";
+      const mode = manualPayroll ? "custom" : !range || sameDates(range, currentDates) ? "current" : sameDates(range, previousDates) ? "previous" : "custom";
       // Keep inactive employees in this response too. Their historical pay
       // entries remain part of payroll and omitting them leaves the frontend
       // with an entry whose employee cannot be resolved.
@@ -296,7 +307,7 @@ async function routeGET(request: Request) {
       const employees = await tx<Employee[]>`
         select id,name,job_role as role,hourly_rate_cents as "hourlyRateCents",pay_method as "payType",fixed_rate_cents as "salaryCents",active
         from employees where property_id=${session.propertyId}::uuid
-          and (membership_id is null or lower(name) = any(${payrollNames}::text[]))
+          and lower(name) = any(${payrollNames}::text[])
         order by active desc,name
       `;
       const payrollIds = employees.map((employee) => employee.id);
@@ -309,6 +320,30 @@ async function routeGET(request: Request) {
         const own = settingsByName.get(nameKey(employee.name))?.payFrequency;
         return [employee.id, own && PAY_FREQUENCIES.includes(own) ? own : frequency] as const;
       }));
+      // Manual payroll is deliberately read-only until staff choose explicit
+      // dates or start a controlled run. Opening the screen must never create
+      // a pay period for an employee configured as "Manual / no schedule".
+      if (manualPayroll && !range) {
+        const manualHistory = await tx<Array<{ id: string; employeeId: string; regularMinutes: number; overtimeMinutes: number; hourlyRateCents: number; grossPayCents: number; calculationType: string; description: string | null; paid: boolean; paidOn: string | null; paymentMethod: string | null; paidAmountCents: number; cashSource: string | null; bankAccountId: string | null; periodId: string; startsOn: string; endsOn: string; payDate: string; periodStatus: string; roomsCleaned: number }>>`
+          select pe.id,pe.employee_id as "employeeId",pe.regular_minutes as "regularMinutes",coalesce(pe.overtime_minutes,0)::int as "overtimeMinutes",coalesce(pe.rate_cents,0)::int as "hourlyRateCents",
+            pe.gross_pay_cents as "grossPayCents",pe.calculation_type as "calculationType",pe.description,pe.paid,pe.paid_on::text as "paidOn",pe.payment_method as "paymentMethod",
+            coalesce((select sum(case when ppmt.status='completed' then ppmt.amount_cents when ppmt.status='reversed' then -ppmt.amount_cents else 0 end) from payroll_payments ppmt where ppmt.payroll_entry_id=pe.id),
+              (select sum(case when cm.kind='payroll' then cm.amount_cents when cm.kind='reversal' then -cm.amount_cents else 0 end) from cash_movements cm where cm.property_id=pe.property_id and cm.resource_type='payroll' and cm.resource_id=pe.id),0)::int as "paidAmountCents",
+            pe.cash_source as "cashSource",pe.bank_account_id as "bankAccountId",pe.pay_period_id as "periodId",pp.starts_on::text as "startsOn",pp.ends_on::text as "endsOn",pp.scheduled_pay_date::text as "payDate",pp.status as "periodStatus",
+            (select count(*) from housekeeping_records h where h.property_id=pe.property_id and h.housekeeper_employee_id=pe.employee_id and h.assignment_status='completed' and h.service_date between pp.starts_on and pp.ends_on)::int as "roomsCleaned"
+          from payroll_entries pe join pay_periods pp on pp.id=pe.pay_period_id
+          where pe.property_id=${session.propertyId}::uuid and pe.employee_id=any(${payrollIds}::uuid[]) and pp.ends_on>=${shiftDate(today, -SCHEDULE_DAYS)}::date
+            and (pe.paid or (pe.description like '{%' and pe.description::jsonb->>'status'='Approved'))
+          order by pp.ends_on desc limit 1000
+        `;
+        const history = manualHistory.filter((entry) => !parseDescription(entry.description).removed).map((entry) => {
+          const meta = parseDescription(entry.description);
+          return { id: entry.id,payrollPeriodId: entry.periodId,employeeId: entry.employeeId,regularMinutes: entry.regularMinutes,overtimeMinutes: entry.overtimeMinutes,doubleTimeMinutes: meta.doubleTimeMinutes ?? 0,payType: entry.calculationType === "salary" ? "salary" : "hourly",hourlyRateCents: entry.hourlyRateCents,grossPayCents: entry.grossPayCents,adjustmentCents: meta.adjustmentCents ?? 0,paymentStatus: entry.paid ? "Paid" : "Approved",paidOn: entry.paidOn,paymentMethod: entry.paymentMethod,paidAmountCents: Math.max(0,entry.paidAmountCents),cashSource: entry.cashSource ?? undefined,bankAccountId: entry.bankAccountId ?? undefined,hoursEntered: Boolean(meta.manualHours),roomsCleaned: entry.roomsCleaned,periodLabel: `${entry.startsOn} to ${entry.endsOn}`,periodStart: entry.startsOn,periodEnd: entry.endsOn,payDate: entry.payDate,customRange: entry.periodStatus === "custom" };
+        });
+        return { frequency,weekStart,payDay: payDay ?? null,state,period: { id: "manual",label: "Manual / no schedule",startDate: today,endDate: today,payDate: "",custom: true },currentPeriod: undefined,previousPeriod: undefined,
+          employees: employees.map((employee) => { const role=employee.role?.toLowerCase() ?? ""; return { id: employee.id,hourlyRateCents: employee.hourlyRateCents ?? 0,payType: employee.payType === "salary" ? "salary" : "hourly",salaryCents: employee.salaryCents ?? 0,jobTitle: employee.role ?? "",name: employee.name?.trim() || "Unnamed employee",role: /housekeep/.test(role) ? "Housekeeper" : /(^|[^a-z])(manager|owner)([^a-z]|$)/.test(role) ? "Manager" : "Other Employee",status: employee.active ? "Active" : "Inactive",payFrequency: frequencyOf.get(employee.id),weekStartDay: weekStart }; }),
+          entries: [],history };
+      }
       // A payroll paid before its scheduled period ends closes only the days
       // through the payment date. The remaining days form a continuation,
       // rather than making the entire week look paid. This also repairs old
@@ -330,8 +365,8 @@ async function routeGET(request: Request) {
         const key = `${dates.start}|${dates.end}`;
         if (!wanted.has(key)) wanted.set(key, { ...dates, payDate: payDateFor(dates.end, scheduleFrequency, schedulePayDay), status });
       };
-      want(currentDates, frequency); want(previousDates, frequency);
-      if (mode === "custom" && range) want(range, "custom", payDay, "custom");
+      if (!manualPayroll) { want(currentDates, frequency); want(previousDates, frequency); }
+      if (mode === "custom") want(range ?? currentDates, "custom", payDay, "custom");
       // An employee's own week start and pay day (Settings › Employees) win over the motel's.
       const weekStartOf = new Map(employees.map((employee) => [employee.id, weekdayOf(settingsByName.get(nameKey(employee.name))?.weekStartDay) ?? weekStart] as const));
       const shownDates = new Map<string, { start: string; end: string }>();
@@ -341,17 +376,19 @@ async function routeGET(request: Request) {
         // -1: this employee is paid 3 days after the period ends, whatever the motel's pay day.
         const ownPayDay = settingsByName.get(nameKey(employee.name))?.payDay;
         const employeePayDay = ownPayDay === -1 ? undefined : weekdayOf(ownPayDay) ?? payDay;
-        const current = datesForPeriod(today, employeeFrequency, employeeWeekStart);
-        const previous = datesForPeriod(shiftDate(current.start, -1), employeeFrequency, employeeWeekStart);
-        want(current, employeeFrequency, employeePayDay); want(previous, employeeFrequency, employeePayDay);
+        const employeeManual = employeeFrequency === "Manual";
+        const current = employeeManual ? range ?? currentDates : datesForPeriod(today, employeeFrequency, employeeWeekStart);
+        const previous = employeeManual ? current : datesForPeriod(shiftDate(current.start, -1), employeeFrequency, employeeWeekStart);
+        if (!employeeManual) { want(current, employeeFrequency, employeePayDay); want(previous, employeeFrequency, employeePayDay); }
+        else if (range) want(current, "custom", employeePayDay, "custom");
         const partial = mode === "current"
           ? earlyPaid.find((paid) => paid.employeeId === employee.id && paid.startsOn >= current.start && paid.endsOn <= current.end)
           : undefined;
         const continuation = partial ? { start: shiftDate(partial.paidOn, 1), end: current.end } : null;
         if (continuation && continuation.start <= continuation.end) want(continuation, employeeFrequency, employeePayDay, "partial");
-        shownDates.set(employee.id, mode === "custom" && range ? range : mode === "previous" ? previous : continuation ?? current);
+        if (!employeeManual || range) shownDates.set(employee.id, employeeManual ? current : mode === "custom" && range ? range : mode === "previous" ? previous : continuation ?? current);
         const startDate = startDates.get(nameKey(employee.name));
-        if (startDate && startDate < current.start) {
+        if (!employeeManual && startDate && startDate < current.start) {
           for (let dates = previous; dates.end >= startDate && dates.end >= scheduleFrom; dates = datesForPeriod(shiftDate(dates.start, -1), employeeFrequency, employeeWeekStart)) want(dates, employeeFrequency, employeePayDay);
         }
       }
@@ -362,7 +399,7 @@ async function routeGET(request: Request) {
         returning id,starts_on::text as start,ends_on::text as end,scheduled_pay_date::text as "payDate",status
       `;
       const periodAt = (dates: { start: string; end: string }) => periodRows.find((row) => sameDates(row, dates))!;
-      const period = periodAt(mode === "custom" && range ? range : mode === "previous" ? previousDates : currentDates);
+      const period = periodAt(mode === "custom" ? range ?? currentDates : mode === "previous" ? previousDates : currentDates);
       const shownPeriodOf = new Map([...shownDates].map(([employeeId, dates]) => [employeeId, periodAt(dates).id] as const));
       const shownIds = [...new Set([period.id, ...shownPeriodOf.values()])];
       // Earlier periods with unpaid entries are recounted too, so time
@@ -374,7 +411,7 @@ async function routeGET(request: Request) {
           and exists (select 1 from payroll_entries pe where pe.pay_period_id=pp.id and pe.paid=false)
       `;
       await recountPeriods(tx, session.propertyId, state, employees, [...periodRows, ...openPeriods], { payChanges, startDates, frequencyOf, shownPeriodOf, weekStartOf });
-      type EntryRow = { id: string; employeeId: string; regularMinutes: number; overtimeMinutes: number; hourlyRateCents: number | null; grossPayCents: number; calculationType: string; description: string | null; paid: boolean; paidOn: string | null; paymentMethod: string | null; cashSource: string | null; bankAccountId: string | null; periodId: string; startsOn: string; endsOn: string; payDate: string; periodStatus: string; roomsCleaned: number };
+      type EntryRow = { id: string; employeeId: string; regularMinutes: number; overtimeMinutes: number; hourlyRateCents: number | null; grossPayCents: number; calculationType: string; description: string | null; paid: boolean; paidOn: string | null; paymentMethod: string | null; paidAmountCents: number; cashSource: string | null; bankAccountId: string | null; periodId: string; startsOn: string; endsOn: string; payDate: string; periodStatus: string; roomsCleaned: number };
       // The pay schedule: every pay period of the last ~13 months, with what
       // is paid and what is still to pay. A custom date range only stays once
       // it is approved or paid; empty pay shows only for employees with a
@@ -382,7 +419,9 @@ async function routeGET(request: Request) {
       const startedIds = employees.filter((employee) => startDates.has(nameKey(employee.name))).map((employee) => employee.id);
       const scheduleRows = await tx<EntryRow[]>`
         select pe.id,pe.employee_id as "employeeId",pe.regular_minutes as "regularMinutes",pe.overtime_minutes as "overtimeMinutes",pe.rate_cents as "hourlyRateCents",
-          pe.gross_pay_cents as "grossPayCents",pe.calculation_type as "calculationType",pe.description,pe.paid,pe.paid_on::text as "paidOn",pe.payment_method as "paymentMethod",pe.cash_source as "cashSource",pe.bank_account_id as "bankAccountId",
+          pe.gross_pay_cents as "grossPayCents",pe.calculation_type as "calculationType",pe.description,pe.paid,pe.paid_on::text as "paidOn",pe.payment_method as "paymentMethod",
+          coalesce((select sum(case when cm.kind='payroll' then cm.amount_cents when cm.kind='reversal' then -cm.amount_cents else 0 end) from cash_movements cm where cm.property_id=pe.property_id and cm.resource_type='payroll' and cm.resource_id=pe.id),0)::int as "paidAmountCents",
+          pe.cash_source as "cashSource",pe.bank_account_id as "bankAccountId",
           pe.pay_period_id as "periodId",pp.starts_on::text as "startsOn",pp.ends_on::text as "endsOn",pp.scheduled_pay_date::text as "payDate",pp.status as "periodStatus",
           (select count(*) from housekeeping_records h where h.property_id=pe.property_id and h.housekeeper_employee_id=pe.employee_id
             and h.assignment_status='completed' and h.service_date between pp.starts_on and pp.ends_on)::int as "roomsCleaned"
@@ -397,10 +436,20 @@ async function routeGET(request: Request) {
       // pay periods, so it is not part of the schedule unless it was already
       // approved or paid that way.
       const isLooseCustom = (entry: EntryRow) => entry.periodStatus === "custom" && !entry.paid && parseDescription(entry.description).status !== "Approved";
-      const history = scheduleRows.filter((entry) => !isLooseCustom(entry));
+      const history = scheduleRows.filter((entry) => {
+        if (isLooseCustom(entry)) return false;
+        const employeeManual = frequencyOf.get(entry.employeeId) === "Manual";
+        // Manual employees have no automatically scheduled open payroll.
+        // Preserve finalized history, and show an approved manual run only
+        // after the owner explicitly chose its dates.
+        return !employeeManual || entry.paid || (entry.periodStatus === "custom" && parseDescription(entry.description).status === "Approved");
+      });
       // The period table: each employee's shown period (paid staff who are no
       // longer on payroll still show in the motel's period).
-      const entries = scheduleRows.filter((entry) => shownPeriodOf.has(entry.employeeId) ? shownPeriodOf.get(entry.employeeId) === entry.periodId : entry.periodId === period.id);
+      const entries = scheduleRows.filter((entry) => {
+        if (frequencyOf.get(entry.employeeId) === "Manual" && !range) return false;
+        return shownPeriodOf.has(entry.employeeId) ? shownPeriodOf.get(entry.employeeId) === entry.periodId : entry.periodId === period.id;
+      });
       const mapEntry = (entry: EntryRow) => {
         const meta = parseDescription(entry.description);
         const effectiveEnd = entry.paid && entry.paidOn && entry.paidOn < entry.endsOn ? entry.paidOn : entry.endsOn;
@@ -408,7 +457,7 @@ async function routeGET(request: Request) {
           id: entry.id, payrollPeriodId: entry.periodId, employeeId: entry.employeeId, regularMinutes: entry.regularMinutes,
           overtimeMinutes: entry.overtimeMinutes ?? 0, doubleTimeMinutes: meta.doubleTimeMinutes ?? 0, payType: entry.calculationType === "salary" ? "salary" : "hourly",
           hourlyRateCents: entry.hourlyRateCents ?? 0, grossPayCents: entry.grossPayCents ?? 0, adjustmentCents: meta.adjustmentCents ?? 0,
-          paymentStatus: entry.paid ? "Paid" : meta.status === "Approved" ? "Approved" : "Pending", paidOn: entry.paidOn, paymentMethod: entry.paymentMethod, cashSource: entry.cashSource ?? undefined, bankAccountId: entry.bankAccountId ?? undefined,
+          paymentStatus: entry.paid ? "Paid" : meta.status === "Approved" ? "Approved" : "Pending", paidOn: entry.paidOn, paymentMethod: entry.paymentMethod, paidAmountCents: Math.max(0, entry.paidAmountCents), cashSource: entry.cashSource ?? undefined, bankAccountId: entry.bankAccountId ?? undefined,
           hoursEntered: Boolean(meta.manualHours), roomsCleaned: Number(entry.roomsCleaned),
           periodLabel: `${entry.startsOn} to ${effectiveEnd}`, periodStart: entry.startsOn, periodEnd: effectiveEnd, payDate: entry.payDate,
           customRange: entry.periodStatus === "custom",
@@ -420,8 +469,8 @@ async function routeGET(request: Request) {
         payDay: payDay ?? null,
         state,
         period: { id: period.id, label: `${period.start} to ${period.end}`, startDate: period.start, endDate: period.end, payDate: period.payDate, custom: period.status === "custom" },
-        currentPeriod: currentDates,
-        previousPeriod: previousDates,
+        currentPeriod: manualPayroll ? undefined : currentDates,
+        previousPeriod: manualPayroll ? undefined : previousDates,
         employees: employees.map((employee) => {
           const role = employee.role?.toLowerCase() ?? "";
           return {
@@ -512,9 +561,40 @@ async function handlePATCH(request: Request) {
           description: `Advance paid to ${employee.name}`, debitAccount: "Employee Advances",
           creditAccount: creditAccountFor(input.paymentMethod, input.cashSource ?? null, bankAccount), amountCents: input.amountCents,
         });
+        await tx`
+          insert into employee_advances(id,property_id,employee_id,advance_type,issued_on,amount_cents,payment_method,cash_source,bank_account_id,allocation_strategy,linked_entry_ids,note,created_by_auth_user_id,legacy_settings_id)
+          values(${input.id}::uuid,${session.propertyId}::uuid,${input.employeeId}::uuid,${input.advanceType ?? "advance"},${input.date}::date,${input.amountCents},${input.paymentMethod},${input.cashSource ?? null},${bankAccount?.id ?? null}::uuid,${input.allocationStrategy ?? "unallocated"},${input.linkedEntryIds ?? []}::uuid[],${input.note ?? null},${session.authUserId ?? null}::uuid,${input.id})
+          on conflict(property_id,legacy_settings_id) do nothing
+        `;
         return true;
       });
       if (!recorded) return Response.json({ error: "Active employee not found." }, { status: 404 });
+      return Response.json({ recorded: true });
+    }
+    if ("action" in input && input.action === "advance-repayment") {
+      const recorded = await productionSql().begin(async (tx) => {
+        const [employee] = await tx<Array<{ name: string }>>`select name from employees where id=${input.employeeId}::uuid and property_id=${session.propertyId}::uuid`;
+        if (!employee) return false;
+        const bankAccount = isBankMethod(input.paymentMethod) ? await bankAccountFor(tx, session.propertyId, input.bankAccountId) : null;
+        const destination = bankAccount ? "bank" : input.cashDestination ?? null;
+        if (!destination) throw new BankAccountError("Choose where the employee repayment was deposited.");
+        await tx`
+          insert into cash_movements (property_id,business_date,from_location,to_location,amount_cents,kind,resource_type,resource_id,description,created_by_auth_user_id,bank_account_id)
+          values (${session.propertyId}::uuid,${input.date}::date,null,${destination},${input.amountCents},'payroll_repayment','payroll-advance-repayment',${input.id}::uuid,${`Employee advance repayment from ${employee.name}${input.note ? ` · ${input.note}` : ""}`},${session.authUserId ?? null}::uuid,${bankAccount?.id ?? null}::uuid)
+        `;
+        await postProductionLedger(tx, { propertyId: session.propertyId, businessDate: input.date, resourceType: "payroll-advance-repayment", resourceId: input.id, description: `Employee advance repayment from ${employee.name}`, debitAccount: creditAccountFor(input.paymentMethod, input.cashDestination ?? null, bankAccount), creditAccount: "Employee Advances", amountCents: input.amountCents });
+        if (input.advanceId) {
+          const [advance] = await tx<Array<{ id: string; remaining: number }>>`
+            select ea.id,(ea.amount_cents-coalesce((select sum(case when paa.allocation_type='reversal' then -paa.amount_cents else paa.amount_cents end) from payroll_advance_allocations paa where paa.advance_id=ea.id),0))::int as remaining
+            from employee_advances ea where ea.property_id=${session.propertyId}::uuid and (ea.id=${input.advanceId}::uuid or ea.legacy_settings_id=${input.advanceId}) and ea.employee_id=${input.employeeId}::uuid for update
+          `;
+          if (!advance || advance.remaining < input.amountCents) throw new BankAccountError("Repayment exceeds the open advance balance.");
+          await tx`insert into payroll_advance_allocations(property_id,advance_id,allocation_type,allocation_date,amount_cents,note,created_by_auth_user_id) values(${session.propertyId}::uuid,${advance.id}::uuid,'employee_repayment',${input.date}::date,${input.amountCents},${input.note ?? null},${session.authUserId ?? null}::uuid)`;
+          if (advance.remaining === input.amountCents) await tx`update employee_advances set status='settled',updated_at=now() where id=${advance.id}::uuid`;
+        }
+        return true;
+      });
+      if (!recorded) return Response.json({ error: "Employee not found." }, { status: 404 });
       return Response.json({ recorded: true });
     }
     if ("action" in input) {
@@ -541,9 +621,11 @@ async function handlePATCH(request: Request) {
       return Response.json({ updated: true });
     }
     const updated = await productionSql().begin(async (tx) => {
-      const [current] = await tx<Array<{ description: string | null; paid: boolean; paidOn: string | null; paymentMethod: string | null; custom: boolean; grossPayCents: number; cashSource: CashSource | null; bankAccountId: string | null; employee: string }>>`
+      const [current] = await tx<Array<{ description: string | null; paid: boolean; paidOn: string | null; paymentMethod: string | null; custom: boolean; grossPayCents: number; cashSource: CashSource | null; bankAccountId: string | null; employee: string; employeeId: string; payrollRunId: string | null; withholdingCents: number; deductionCents: number; advanceAppliedCents: number }>>`
         select pe.description,pe.paid,pe.paid_on::text as "paidOn",pe.payment_method as "paymentMethod",pp.status='custom' as custom,
-          pe.gross_pay_cents as "grossPayCents",pe.cash_source as "cashSource",pe.bank_account_id as "bankAccountId",coalesce(e.name,'Employee') as employee
+          pe.gross_pay_cents as "grossPayCents",pe.cash_source as "cashSource",pe.bank_account_id as "bankAccountId",coalesce(e.name,'Employee') as employee,
+          pe.employee_id as "employeeId",pe.payroll_run_id as "payrollRunId",coalesce(pe.withholding_cents,0)::int as "withholdingCents",
+          coalesce(pe.deduction_cents,0)::int as "deductionCents",coalesce(pe.advance_applied_cents,0)::int as "advanceAppliedCents"
         from payroll_entries pe join pay_periods pp on pp.id=pe.pay_period_id left join employees e on e.id=pe.employee_id
         where pe.id=${input.id}::uuid and pe.property_id=${session.propertyId}::uuid for update of pe
       `;
@@ -559,7 +641,13 @@ async function handlePATCH(request: Request) {
       const paidOn = paid ? input.paidOn ?? current.paidOn ?? await propertyBusinessDate(tx, session.propertyId) : null;
       const description = { ...meta, adjustmentCents: input.adjustmentCents ?? meta.adjustmentCents ?? 0, status };
       const amountCents = current.grossPayCents + (description.adjustmentCents ?? 0);
-      const handedCents = paid ? Math.min(amountCents, input.paidAmountCents ?? amountCents) : 0;
+      const withholdingCents = paid ? input.withholdingCents ?? current.withholdingCents : 0;
+      const deductionCents = paid ? input.deductionCents ?? current.deductionCents : 0;
+      const advanceAppliedCents = paid ? input.advanceAppliedCents ?? current.advanceAppliedCents : 0;
+      if (withholdingCents + deductionCents + advanceAppliedCents > amountCents) return "breakdown" as const;
+      const handedCents = paid ? Math.min(amountCents, input.paidAmountCents ?? Math.max(0, amountCents - withholdingCents - deductionCents - advanceAppliedCents)) : 0;
+      const paymentBreakdown = payrollAmounts({ regularCents: amountCents, overtimeCents: 0, doubleTimeCents: 0, adjustmentCents: 0, withholdingCents, deductionCents, advanceAppliedCents, directPaymentCents: handedCents });
+      if (paid && !paymentBreakdown.reconciled) return "breakdown" as const;
       // A payroll fully covered by an earlier employee advance still needs to
       // be closed, but no cash moves today. Do not require a drawer/safe (or a
       // bank account) for a zero-dollar settlement.
@@ -574,7 +662,16 @@ async function handlePATCH(request: Request) {
       // one now only labels it and must not take the cash out a second time.
       const sourceChanged = (current.cashSource !== null && current.cashSource !== cashSource)
         || (current.bankAccountId !== null && current.bankAccountId !== (bankAccount?.id ?? null));
-      const moneyChanged = current.paid !== paid || (paid && (current.paymentMethod !== paymentMethod || sourceChanged || oldAmountCents !== amountCents));
+      const [recordedPayment] = await tx<Array<{ amountCents: number }>>`
+        select coalesce(sum(case when status='completed' then amount_cents when status='reversed' then -amount_cents else 0 end),0)::int as "amountCents"
+        from payroll_payments where property_id=${session.propertyId}::uuid and payroll_entry_id=${input.id}::uuid
+      `;
+      const [legacyMovement] = await tx<Array<{ amountCents: number }>>`
+        select coalesce(sum(case when kind='payroll' then amount_cents when kind='reversal' then -amount_cents else 0 end),0)::int as "amountCents"
+        from cash_movements where property_id=${session.propertyId}::uuid and resource_type='payroll' and resource_id=${input.id}::uuid
+      `;
+      const oldHandedCents = recordedPayment.amountCents || legacyMovement.amountCents;
+      const moneyChanged = current.paid !== paid || (paid && (current.paymentMethod !== paymentMethod || sourceChanged || oldAmountCents !== amountCents || oldHandedCents !== handedCents || current.withholdingCents !== withholdingCents || current.deductionCents !== deductionCents || current.advanceAppliedCents !== advanceAppliedCents));
       if (moneyChanged && current.paid) {
         const today = await propertyBusinessDate(tx, session.propertyId);
         const returned = await reverseCashOut(tx, { propertyId: session.propertyId, authUserId: session.authUserId, resourceType: "payroll", resourceId: input.id, description: `Wages for ${current.employee} un-paid · cash returned` });
@@ -593,9 +690,22 @@ async function handlePATCH(request: Request) {
           propertyId: session.propertyId, businessDate: today, resourceType: "payroll", resourceId: input.id,
           description: `Returned wage cash put in the safe`, debitAccount: CASH_ACCOUNTS.safe, creditAccount: CASH_ACCOUNTS.drawer, amountCents: returned.amountCents,
         });
+        await tx`update payroll_payments set status='reversed' where property_id=${session.propertyId}::uuid and payroll_entry_id=${input.id}::uuid and status='completed'`;
+        const allocations = await tx<Array<{ id: string; advanceId: string; amountCents: number }>>`
+          select id,advance_id as "advanceId",amount_cents as "amountCents" from payroll_advance_allocations
+          where property_id=${session.propertyId}::uuid and payroll_entry_id=${input.id}::uuid and allocation_type='payroll'
+            and not exists(select 1 from payroll_advance_allocations reversal where reversal.reverses_allocation_id=payroll_advance_allocations.id)
+        `;
+        const reversalDate = await propertyBusinessDate(tx, session.propertyId);
+        for (const allocation of allocations) {
+          await tx`insert into payroll_advance_allocations(property_id,advance_id,payroll_entry_id,allocation_type,allocation_date,amount_cents,reverses_allocation_id,note,created_by_auth_user_id) values(${session.propertyId}::uuid,${allocation.advanceId}::uuid,${input.id}::uuid,'reversal',${reversalDate}::date,${allocation.amountCents},${allocation.id}::uuid,'Payroll payment reversed',${session.authUserId ?? null}::uuid)`;
+          await tx`update employee_advances set status='open',updated_at=now() where id=${allocation.advanceId}::uuid`;
+        }
       }
       await tx`
-        update payroll_entries set paid=${paid},paid_on=${paidOn}::date,payment_method=${paymentMethod},cash_source=${cashSource},bank_account_id=${bankAccount?.id ?? null}::uuid,description=${tx.json(description)}::text,updated_at=now()
+        update payroll_entries set paid=${paid},paid_on=${paidOn}::date,payment_method=${paymentMethod},cash_source=${cashSource},bank_account_id=${bankAccount?.id ?? null}::uuid,
+          withholding_cents=${withholdingCents},deduction_cents=${deductionCents},advance_applied_cents=${advanceAppliedCents},
+          net_pay_cents=${handedCents},version=version+1,description=${tx.json(description)}::text,updated_at=now()
         where id=${input.id}::uuid and property_id=${session.propertyId}::uuid
       `;
       if (moneyChanged && paid && amountCents > 0) {
@@ -610,18 +720,50 @@ async function handlePATCH(request: Request) {
           description: `Wages paid to ${current.employee} (${paymentMethod}${cashSource ? ` · ${cashSource === "drawer" ? "Cash Drop" : "Safe"}` : bankAccount ? ` · ${bankAccount.name}` : ""})`,
           debitAccount: "Payroll Expense", creditAccount: creditAccountFor(paymentMethod ?? "Cash", cashSource, bankAccount), amountCents: handedCents,
         });
-        // Tax withheld and advances taken back are part of the wage but were not handed over now.
-        if (amountCents > handedCents) await postProductionLedger(tx, {
+        if (withholdingCents) await postProductionLedger(tx, {
           propertyId: session.propertyId, businessDate: paidOn!, resourceType: "payroll", resourceId: input.id,
-          description: `Wages for ${current.employee}: withheld tax and advances repaid`,
-          debitAccount: "Payroll Expense", creditAccount: "Payroll Withholding & Advances", amountCents: amountCents - handedCents,
+          description: `Wages for ${current.employee}: payroll withholding`,
+          debitAccount: "Payroll Expense", creditAccount: "Payroll Withholding Payable", amountCents: withholdingCents,
         });
+        if (deductionCents) await postProductionLedger(tx, {
+          propertyId: session.propertyId, businessDate: paidOn!, resourceType: "payroll", resourceId: input.id,
+          description: `Wages for ${current.employee}: payroll deductions`,
+          debitAccount: "Payroll Expense", creditAccount: "Payroll Deductions Payable", amountCents: deductionCents,
+        });
+        if (advanceAppliedCents) await postProductionLedger(tx, {
+          propertyId: session.propertyId, businessDate: paidOn!, resourceType: "payroll", resourceId: input.id,
+          description: `Wages for ${current.employee}: employee advance applied`,
+          debitAccount: "Payroll Expense", creditAccount: "Employee Advances", amountCents: advanceAppliedCents,
+        });
+        await tx`
+          insert into payroll_payments(property_id,payroll_run_id,payroll_entry_id,employee_id,payment_date,amount_cents,payment_method,cash_source,bank_account_id,status,created_by_auth_user_id)
+          values(${session.propertyId}::uuid,${current.payrollRunId ?? null}::uuid,${input.id}::uuid,${current.employeeId}::uuid,${paidOn!}::date,${handedCents},${paymentMethod ?? "Other"},${cashSource},${bankAccount?.id ?? null}::uuid,'completed',${session.authUserId ?? null}::uuid)
+        `;
+        let advanceLeft = Math.max(0, advanceAppliedCents);
+        if (advanceLeft) {
+          const advances = await tx<Array<{ id: string; remaining: number }>>`
+            select ea.id,(ea.amount_cents-coalesce((select sum(case when paa.allocation_type='reversal' then -paa.amount_cents else paa.amount_cents end) from payroll_advance_allocations paa where paa.advance_id=ea.id),0))::int as remaining
+            from employee_advances ea where ea.property_id=${session.propertyId}::uuid and ea.employee_id=${current.employeeId}::uuid and ea.status='open'
+              and ea.issued_on<=${paidOn!}::date and ea.allocation_strategy<>'unallocated'
+              and (ea.allocation_strategy<>'linked' or ${input.id}::uuid=any(ea.linked_entry_ids)) order by ea.issued_on,ea.created_at for update
+          `;
+          for (const advance of advances) {
+            const applied = Math.min(advanceLeft, Math.max(0, advance.remaining));
+            if (!applied) continue;
+            await tx`insert into payroll_advance_allocations(property_id,advance_id,payroll_entry_id,allocation_type,allocation_date,amount_cents,created_by_auth_user_id) values(${session.propertyId}::uuid,${advance.id}::uuid,${input.id}::uuid,'payroll',${paidOn!}::date,${applied},${session.authUserId ?? null}::uuid)`;
+            if (applied === advance.remaining) await tx`update employee_advances set status='settled',updated_at=now() where id=${advance.id}::uuid`;
+            advanceLeft -= applied;
+            if (!advanceLeft) break;
+          }
+          if (advanceLeft) throw new BankAccountError("The selected advance balance changed. Review payroll before paying.");
+        }
       }
       return "updated" as const;
     });
     if (updated === "missing") return Response.json({ error: "Payroll entry not found." }, { status: 404 });
     if (updated === "paid") return Response.json({ error: "This pay is already marked paid. Mark it Pending to change the adjustment." }, { status: 409 });
     if (updated === "source") return Response.json({ error: "Choose where the cash came from: Cash Drop (front desk drawer) or Cash in Safe." }, { status: 400 });
+    if (updated === "breakdown") return Response.json({ error: "Payment must reconcile exactly: gross wages = cash or bank paid + withholding + deductions + advance credit." }, { status: 400 });
     if (updated === "custom") return Response.json({ error: "A custom date range is only for checking hours. Pay each pay period from the Pay Schedule instead." }, { status: 409 });
     return Response.json({ updated: true });
   } catch (error) {
