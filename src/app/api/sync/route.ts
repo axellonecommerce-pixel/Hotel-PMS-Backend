@@ -41,6 +41,7 @@ async function routeGET(request: Request) {
           (select concat(max(updated_at), ':', count(*)) from reservations where property_id=${id}::uuid),
           (select concat(max(updated_at), ':', count(*)) from reservation_rooms where property_id=${id}::uuid))) as stays,
         md5(coalesce((select concat(max(created_at), ':', count(*)) from reservation_activity where property_id=${id}::uuid), '')) as activity,
+        md5(coalesce((select concat(max(greatest(created_at,coalesce(read_at,created_at),coalesce(resolved_at,created_at))), ':', count(*), ':', count(*) filter (where resolved_at is null)) from notifications where property_id=${id}::uuid), '')) as notifications,
         md5(concat_ws('|',
           (select concat(max(created_at), ':', count(*)) from payments where property_id=${id}::uuid),
           (select concat(max(created_at), ':', count(*), ':', sum(amount_cents)) from payment_allocations where property_id=${id}::uuid),

@@ -47,6 +47,10 @@ async function routeGET(request: Request) {
       permissions: [...access.permissions],
       reports: access.reports,
       settings: access.settings,
+      subscription: {
+        readOnly: Boolean(session.subscriptionExpired),
+        expiresOn: session.subscriptionExpiresOn ?? null,
+      },
     });
   } catch (propertyError) {
     // Platform administrators do not belong to a motel. Check that separate,

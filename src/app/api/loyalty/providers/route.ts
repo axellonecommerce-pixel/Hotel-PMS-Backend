@@ -2,7 +2,7 @@ import { z } from "zod";
 
 import { propertyAccessResponse, requirePropertySession, requireSettingsSection } from "@/server/auth/property-session";
 import { withRequestContext } from "@/server/db/request-context";
-import { sendEmail } from "@/server/loyalty/reminders";
+import { sendEmail } from "@/server/email/delivery";
 import { webPushProviderStatus } from "@/server/loyalty/web-push";
 
 const testSchema = z.object({ channel: z.literal("email"), destination: z.string().email().max(320) });

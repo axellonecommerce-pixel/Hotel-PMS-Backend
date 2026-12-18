@@ -1,4 +1,5 @@
 import type { Sql } from "postgres";
+import { sendEmail } from "@/server/email/delivery";
 import { isExpiredPushSubscription, sendWebPush, type StoredPushSubscription } from "./web-push";
 
 type Candidate = {
@@ -10,13 +11,6 @@ type Candidate = {
 function fill(template: string, row: Candidate, nightsLeft: number) {
   return template.replaceAll("{firstName}", row.firstName).replaceAll("{nightsLeft}", String(nightsLeft))
     .replaceAll("{reward}", row.rewardDescription).replaceAll("{memberId}", row.memberNumber);
-}
-
-export async function sendEmail(to: string, subject: string, message: string) {
-  const key = process.env.RESEND_API_KEY; const from = process.env.LOYALTY_EMAIL_FROM;
-  if (!key || !from) throw new Error("Email provider is not configured.");
-  const response = await fetch("https://api.resend.com/emails", { method: "POST", headers: { Authorization: `Bearer ${key}`, "Content-Type": "application/json" }, body: JSON.stringify({ from, to: [to], subject, text: message }) });
-  if (!response.ok) throw new Error(`Email provider returned ${response.status}.`);
 }
 
 export async function processLoyaltyReminders(sql: Sql) {

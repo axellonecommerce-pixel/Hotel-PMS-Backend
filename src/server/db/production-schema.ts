@@ -802,6 +802,28 @@ export const expenses = pgTable("expenses", {
   updatedAt: updatedAt(),
 });
 
+export const bankStatementImports = pgTable("bank_statement_imports", {
+  id: id(), propertyId: propertyId(), bankAccountId: uuid("bank_account_id").notNull(),
+  fileName: text("file_name").notNull(), fileHash: text("file_hash").notNull(), format: text("format").notNull(),
+  status: text("status").notNull().default("reviewing"), transactionCount: integer("transaction_count").notNull().default(0),
+  postedCount: integer("posted_count").notNull().default(0), createdByAuthUserId: uuid("created_by_auth_user_id"),
+  createdAt: createdAt(), updatedAt: updatedAt(),
+}, (table) => [uniqueIndex("bank_statement_import_file").on(table.propertyId, table.bankAccountId, table.fileHash), index("bank_statement_imports_property_time").on(table.propertyId, table.createdAt)]);
+
+export const bankStatementTransactions = pgTable("bank_statement_transactions", {
+  id: id(), propertyId: propertyId(), importId: uuid("import_id").notNull().references(() => bankStatementImports.id), rowNumber: integer("row_number").notNull(),
+  fingerprint: text("fingerprint").notNull(), transactionDate: date("transaction_date").notNull(), description: text("description").notNull(),
+  normalizedMerchant: text("normalized_merchant").notNull(), suggestedVendor: text("suggested_vendor").notNull(), reference: text("reference"), direction: text("direction").notNull(), amountCents: integer("amount_cents").notNull(),
+  suggestedCategory: text("suggested_category"), confidence: text("confidence").notNull(), suggestionReason: text("suggestion_reason").notNull(), status: text("status").notNull(),
+  duplicateExpenseId: uuid("duplicate_expense_id").references(() => expenses.id), expenseId: uuid("expense_id").references(() => expenses.id), rawData: jsonb("raw_data").notNull().default({}),
+  createdAt: createdAt(), updatedAt: updatedAt(),
+}, (table) => [uniqueIndex("bank_statement_transaction_row").on(table.importId, table.rowNumber), index("bank_statement_transactions_fingerprint").on(table.propertyId, table.fingerprint)]);
+
+export const expenseCategoryRules = pgTable("expense_category_rules", {
+  id: id(), propertyId: propertyId(), merchantKey: text("merchant_key").notNull(), category: text("category").notNull(), timesConfirmed: integer("times_confirmed").notNull().default(1),
+  createdByAuthUserId: uuid("created_by_auth_user_id"), createdAt: createdAt(), updatedAt: updatedAt(),
+}, (table) => [uniqueIndex("expense_category_rules_merchant").on(table.propertyId, table.merchantKey)]);
+
 export const recurringExpenses = pgTable("recurring_expenses", {
   id: id(),
   propertyId: propertyId(),

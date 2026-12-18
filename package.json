@@ -16,6 +16,7 @@
     "better-sqlite3": "^13.0.3",
     "drizzle-orm": "^0.45.3",
     "next": "16.4.3",
+    "pdfjs-dist": "^6.5.438",
     "postgres": "^3.4.9",
     "qrcode": "^1.5.4",
     "react": "19.2.0",

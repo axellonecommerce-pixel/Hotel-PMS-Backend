@@ -19,6 +19,9 @@ import {
   type PropertySession,
   type Role,
 } from "./authorization";
+import { isMutationMethod, subscriptionExpiredResponse, SubscriptionExpiredError } from "./subscription-lock";
+
+export { isMutationMethod, SubscriptionExpiredError } from "./subscription-lock";
 
 export { STAFF_ACCESS_KEY };
 
@@ -83,19 +86,23 @@ export async function requirePropertySession(request: Request, permission: Permi
   const authUserId = await verifiedAuthUserId(request);
   const requestedPropertyId = request.headers.get("x-property-id");
   const memberships = hasProductionDatabase()
-    ? await productionSql()<Array<{ propertyId: string; role: string; active: boolean; authUserId: string; staffAccess: unknown }>>`
+    ? await productionSql()<Array<{ propertyId: string; role: string; active: boolean; authUserId: string; staffAccess: unknown; subscriptionExpired: boolean; subscriptionExpiresOn: string | null }>>`
         select m.property_id as "propertyId", m.role, m.active,
           m.auth_user_id::text as "authUserId",
           (select ps.value from property_settings ps
-            where ps.property_id=m.property_id and ps.key=${STAFF_ACCESS_KEY}) as "staffAccess"
+            where ps.property_id=m.property_id and ps.key=${STAFF_ACCESS_KEY}) as "staffAccess",
+          coalesce(s.expires_on < (now() at time zone coalesce(nullif(p.timezone,''),'America/Los_Angeles'))::date,false) as "subscriptionExpired",
+          s.expires_on::text as "subscriptionExpiresOn"
         from property_memberships m
         join properties p on p.id=m.property_id
+        left join platform_subscriptions s on s.property_id=m.property_id
         where m.auth_user_id = ${authUserId}::uuid and m.active = true and p.status <> 'deleted'
       `
     : await db.query.propertyMemberships.findMany({
         where: and(eq(propertyMemberships.authUserId, authUserId), eq(propertyMemberships.active, true)),
       });
-  let membership: { propertyId: string; role: string; active: boolean; staffAccess?: unknown; roleLabel?: string } | null = selectPropertyMembership<{ propertyId: string; role: string; active: boolean; staffAccess?: unknown; roleLabel?: string }>(memberships, requestedPropertyId);
+  type SessionMembership = { propertyId: string; role: string; active: boolean; staffAccess?: unknown; roleLabel?: string; subscriptionExpired?: boolean; subscriptionExpiresOn?: string | null };
+  let membership: SessionMembership | null = selectPropertyMembership<SessionMembership>(memberships, requestedPropertyId);
   // A designated Platform Admin may inspect a selected property after
   // provisioning it. Normal users still need an active property membership.
   if (!membership && requestedPropertyId) {
@@ -118,6 +125,8 @@ export async function requirePropertySession(request: Request, permission: Permi
     active: membership.active,
     access: effectiveAccess(layers.custom ? layers.custom.basedOn : membership.role, layers.override, layers.roleOverride),
     roleLabel: layers.custom?.name ?? roleLabels[membership.role],
+    subscriptionExpired: Boolean(membership.subscriptionExpired),
+    subscriptionExpiresOn: membership.subscriptionExpiresOn ?? null,
   };
   // Anyone who turned two-step sign-in on must have entered the code.
   if (await missingSecondStep(authUserId, bearerToken(request) ?? "")) {
@@ -128,6 +137,7 @@ export async function requirePropertySession(request: Request, permission: Permi
   const results = wanted.map((item) => authorizePropertyAccess(session, membership!.propertyId, item));
   const authorization = results.find((result) => result.allowed) ?? results[0];
   if (!authorization.allowed) throw new PropertyAccessError(authorization.status === 401 ? 401 : 403, "You do not have permission for this action.");
+  if (session.subscriptionExpired && isMutationMethod(request.method)) throw new SubscriptionExpiredError(session.subscriptionExpiresOn ?? null);
   return session;
 }
 
@@ -136,6 +146,7 @@ export function propertyAccessResponse(error: unknown) {
     return Response.json(error.code ? { error: error.message, code: error.code } : { error: error.message }, { status: error.status });
   }
   if (error instanceof SignInCheckUnavailable) return Response.json({ error: error.message }, { status: 503 });
+  if (error instanceof SubscriptionExpiredError) return subscriptionExpiredResponse(error);
   // The database's double-booking backstop (migration 0026) says which room
   // and reservation clash; that message is ours and safe to show.
   const dbError = error as { code?: unknown; message?: unknown; severity?: unknown };

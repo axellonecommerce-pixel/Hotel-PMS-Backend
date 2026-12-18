@@ -177,6 +177,9 @@ export type PropertySession = {
   access?: EffectiveAccess;
   /** "Front Desk", or the owner's own role name ("Night Auditor"). */
   roleLabel?: string;
+  /** Expired subscriptions keep the motel readable but block every mutation. */
+  subscriptionExpired?: boolean;
+  subscriptionExpiresOn?: string | null;
 };
 
 export type MembershipCandidate = {
@@ -218,6 +221,7 @@ export const settingsKeySections: Record<string, string> = {
   rooms: "Rooms",
   buildings: "Rooms",
   floorMapLocations: "Floor Plan Layout",
+  floorMapStatusColors: "Floor Plan Layout",
   rateCodes: "Rate Plans",
   promotions: "Rate Plans",
   reservationSources: "Reservation Sources",

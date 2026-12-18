@@ -75,6 +75,9 @@ that permission. Automated delivery uses the scheduled
 `/api/jobs/loyalty-reminders` job: configure the VAPID variables for web push
 and `RESEND_API_KEY` plus `LOYALTY_EMAIL_FROM` for optional email. Reminders are
 disabled by default and are sent only to subscribed devices or consented email.
+Guest folios and review requests use the same provider for direct delivery.
+Set `GUEST_EMAIL_FROM` to a separate verified sender if desired; otherwise they
+use `LOYALTY_EMAIL_FROM`.
 
 ## Platform Admin
 

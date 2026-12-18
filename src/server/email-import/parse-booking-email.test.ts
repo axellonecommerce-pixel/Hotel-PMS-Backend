@@ -243,6 +243,27 @@ Please bill only the nights booked by Expedia to the virtual card. The guest is 
     expect(booking).toMatchObject({ firstName: "Albert", lastName: "Sample", nightlyRatesCents: [5903], taxCents: 590, totalCents: 6493, virtualCard: true });
   });
 
+  test("Expedia Partner Central: reads Guest Name and Traveler Name templates", () => {
+    const guestName = parseBookingEmail({
+      subject: expediaSubject,
+      text: expediaRows.replace("Guest: Casey Sample", "Guest Name:\nMorgan Example"),
+    });
+    const travelerName = parseBookingEmail({
+      subject: expediaSubject,
+      text: expediaRows.replace("Guest: Casey Sample", "Traveler Name: Example, Taylor"),
+    });
+    expect(guestName).toMatchObject({ firstName: "Morgan", lastName: "Example" });
+    expect(travelerName).toMatchObject({ firstName: "Taylor", lastName: "Example" });
+  });
+
+  test("Expedia Partner Central: reads separate guest first and last name fields", () => {
+    const booking = parseBookingEmail({
+      subject: expediaSubject,
+      text: expediaRows.replace("Guest: Casey Sample", "Guest First Name: Avery\nGuest Last Name: Sample"),
+    });
+    expect(booking).toMatchObject({ firstName: "Avery", lastName: "Sample" });
+  });
+
   test("card expiry and validation code lines never get past the card filter", () => {
     const cleaned = removeCardDetails(virtualCardEmail);
     expect(cleaned).not.toMatch(/4111|Expiration Date|Validation Code|\b123\b/);

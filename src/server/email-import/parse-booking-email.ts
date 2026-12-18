@@ -222,6 +222,42 @@ function readStayflexi(text: string, subject: string): EmailBooking | null {
  */
 const DATE_TEXT = String.raw`[A-Za-z]{3,9}\.? \d{1,2},? \d{4}`;
 
+const EXPEDIA_GUEST_TRAILING_LABEL = /\s+(?:Booked\s+on|Guest\s+(?:Email|Phone)|Reservation\s+ID|Room\s+Type|Check-?In)\s*:.*$/i;
+
+function expediaGuestName(lines: string[]) {
+  const valueAfter = (pattern: RegExp) => {
+    const lineIndex = lines.findIndex((line) => pattern.test(line));
+    if (lineIndex < 0) return undefined;
+    const match = pattern.exec(lines[lineIndex]);
+    const sameLine = match ? lines[lineIndex].slice((match.index ?? 0) + match[0].length).trim() : "";
+    const nextLine = lines[lineIndex + 1] ?? "";
+    const value = sameLine || (!/:/.test(nextLine) ? nextLine : "");
+    return {
+      lineIndex,
+      value: value.replace(EXPEDIA_GUEST_TRAILING_LABEL, "").trim(),
+    };
+  };
+
+  // Expedia has used both a single Guest/Traveler field and separate first
+  // and last name fields across Partner Central email templates.
+  const first = valueAfter(/\b(?:Guest\s+)?First\s+Name\s*:\s*/i);
+  const last = valueAfter(/\b(?:Guest\s+)?Last\s+Name\s*:\s*/i);
+  if (first?.value || last?.value) {
+    return {
+      lineIndex: Math.min(first?.lineIndex ?? Number.MAX_SAFE_INTEGER, last?.lineIndex ?? Number.MAX_SAFE_INTEGER),
+      name: `${first?.value ?? ""} ${last?.value ?? ""}`.trim(),
+    };
+  }
+
+  const full = valueAfter(/\b(?:Guest\s+Name|Primary\s+Guest|Traveler\s+Name|Customer\s+Name|Guest(?!\s+(?:Email|Phone)))\s*:\s*/i);
+  if (!full?.value) return { lineIndex: -1, name: "" };
+  const commaName = /^([^,]+),\s*(.+)$/.exec(full.value);
+  return {
+    lineIndex: full.lineIndex,
+    name: commaName ? `${commaName[2]} ${commaName[1]}` : full.value,
+  };
+}
+
 function readExpedia(text: string, subject: string): EmailBooking | null {
   if (!/expedia|hotels\.com|vrbo/i.test(`${subject}\n${text.slice(0, 600)}`) || !/Reservation\s+ID\s*:/i.test(text)) return null;
   const confirmation = after(text, String.raw`Reservation\s+ID`, String.raw`(\d{6,})`);
@@ -265,16 +301,11 @@ function readExpedia(text: string, subject: string): EmailBooking | null {
   // "Expedia collects payment from traveler: Hotel charges virtual card."
   const virtualCard = expediaCollects && /charges?\s+(?:the\s+)?virtual\s+card|virtual\s+card\s+will\s+be\s+activated|Expedia\s+Virtual\s+Card/i.test(text);
   const heading = /(?:^|\n)\s*((?:New|Modified|Cancell?ed|Changed)\s+Reservation)/i.exec(text)?.[1] ?? "";
-  // "Guest: Spencer Lowell" with the phone on the same line or the next one.
-  // The label can share its line with "Reservation ID: …" and "Booked on: …";
-  // "Guest Email:" is not it. A name alone on the next line is read too.
-  const guestLabel = /(?:^|\s)Guest\s*:\s*/i;
-  const guestAt = lines.findIndex((line) => guestLabel.test(line));
-  const afterLabel = guestAt >= 0 ? lines[guestAt].slice((guestLabel.exec(lines[guestAt])?.index ?? 0)).replace(guestLabel, "") : "";
-  const guestLine = afterLabel.trim() || (guestAt >= 0 && !/:/.test(lines[guestAt + 1] ?? ":") ? lines[guestAt + 1] : "");
+  const guest = expediaGuestName(lines);
   const phonePattern = /([+(]?\d[\d ()-]{8,}\d)/;
-  const phone = phonePattern.exec(guestLine)?.[1] ?? (guestAt >= 0 ? phonePattern.exec(/^[+(]?\d/.test(lines[guestAt + 1] ?? "") ? lines[guestAt + 1] : "")?.[1] : undefined);
-  const name = guestLine.replace(/Booked\s+on.*$/i, "").replace(phonePattern, "").replace(/\s{2,}/g, " ").trim();
+  const nearbyGuestLines = guest.lineIndex >= 0 ? [guest.name, ...lines.slice(guest.lineIndex + 1, guest.lineIndex + 4)].join("\n") : "";
+  const phone = after(text, String.raw`Guest\s+Phone`, String.raw`([+\d][\d ().-]{6,})`) ?? phonePattern.exec(nearbyGuestLines)?.[1];
+  const name = guest.name.replace(phonePattern, "").replace(/\s{2,}/g, " ").trim();
   const brand = /hotels\.com/i.test(subject) ? "Hotels.com" : /vrbo/i.test(subject) ? "Vrbo" : "Expedia";
   return {
     provider: "Expedia",

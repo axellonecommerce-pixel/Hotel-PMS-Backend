@@ -8,7 +8,7 @@ import { ensureLoyaltyMembership, issueAvailableRewards } from "@/server/loyalty
 import { publicCardUrl } from "@/server/loyalty/public-card-url";
 import { applyLoyaltyReward, restoreLoyaltyReward } from "@/server/loyalty/redemption";
 import { recordChange } from "@/server/realtime/change-events";
-import { sendEmail } from "@/server/loyalty/reminders";
+import { sendEmail } from "@/server/email/delivery";
 import { isExpiredPushSubscription, sendWebPush, type StoredPushSubscription } from "@/server/loyalty/web-push";
 
 const bodySchema = z.discriminatedUnion("action", [

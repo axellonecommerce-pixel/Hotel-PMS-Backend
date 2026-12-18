@@ -5,8 +5,8 @@ import { propertyAccessResponse, requirePropertySession } from "@/server/auth/pr
 import { db } from "@/server/db/client";
 import { expenses } from "@/server/db/schema";
 import { hasProductionDatabase, productionSql } from "@/server/db/production";
-import { postProductionLedger } from "@/server/finance/production-finance";
-import { BankAccountError, bankAccountFor, CASH_SOURCES, creditAccountFor, isBankMethod, payOut } from "@/server/finance/cash-sources";
+import { BankAccountError, CASH_SOURCES } from "@/server/finance/cash-sources";
+import { createProductionExpense } from "@/server/expenses/create-expense";
 import { paidWagesAsExpenses } from "@/server/finance/paid-wages";
 import { listOtaCommissions } from "@/server/finance/ota-commission";
 import { ShiftRequiredError } from "@/server/finance/shift-guard";
@@ -99,46 +99,18 @@ async function handlePOST(request: Request) {
     const now = new Date().toISOString();
     if (hasProductionDatabase()) {
       const created = await productionSql().begin(async (tx) => {
-        // Check, debit card and transfer payments come out of a bank account.
-        const bankAccount = isBankMethod(parsed.data.paymentMethod) ? await bankAccountFor(tx, session.propertyId, parsed.data.bankAccountId) : null;
-        let [vendor] = await tx<Array<{ id: string }>>`
-          select id from vendors where property_id=${session.propertyId}::uuid and lower(name)=lower(${parsed.data.vendor}) limit 1
-        `;
-        if (!vendor) [vendor] = await tx<Array<{ id: string }>>`
-          insert into vendors (property_id,name) values (${session.propertyId}::uuid,${parsed.data.vendor}) returning id
-        `;
-        const [expense] = await tx<Array<{ id: string }>>`
-          insert into expenses (property_id,vendor_id,expense_date,category,description,payment_method,amount_cents,cash_source,bank_account_id)
-          values (${session.propertyId}::uuid,${vendor.id}::uuid,${parsed.data.date}::date,${parsed.data.category},${parsed.data.description},${parsed.data.paymentMethod},${parsed.data.amountCents},${cashSource},${bankAccount?.id ?? null}::uuid)
-          returning id
-        `;
-        const source = cashSource ?? (bankAccount ? "bank" as const : null);
-        if (source) await payOut(tx, {
-          propertyId: session.propertyId, authUserId: session.authUserId, source, bankAccount, amountCents: parsed.data.amountCents,
-          kind: "expense", resourceType: "expense", resourceId: expense.id, paidTo: parsed.data.vendor, reason: `Expense · ${parsed.data.category}`,
-          description: `${parsed.data.vendor} · ${parsed.data.description}`,
-        });
+        const expense = await createProductionExpense(tx, session, { ...parsed.data, cashSource });
         let recurringExpense: { id: string; category: string; vendor: string; description: string; paymentMethod: string; amountCents: number; recurrence: string; nextDueDate: string } | undefined;
         if (parsed.data.recurring && parsed.data.recurrence && parsed.data.nextDueDate) {
           const [createdRecurringExpense] = await tx<Array<{ id: string; category: string; description: string; paymentMethod: string; amountCents: number; recurrence: string; nextDueDate: string }>>`
           insert into recurring_expenses (property_id,vendor_id,category,description,payment_method,amount_cents,frequency,next_run_on,bank_account_id)
-          values (${session.propertyId}::uuid,${vendor.id}::uuid,${parsed.data.category},${parsed.data.description},${parsed.data.paymentMethod},${parsed.data.amountCents},${parsed.data.recurrence},${parsed.data.nextDueDate}::date,${bankAccount?.id ?? null}::uuid)
+          values (${session.propertyId}::uuid,${expense.vendorId}::uuid,${parsed.data.category},${parsed.data.description},${parsed.data.paymentMethod},${parsed.data.amountCents},${parsed.data.recurrence},${parsed.data.nextDueDate}::date,${expense.bankAccount?.id ?? null}::uuid)
           returning id,category,description,payment_method as "paymentMethod",amount_cents as "amountCents",frequency as recurrence,next_run_on::text as "nextDueDate"
         `;
           recurringExpense = { ...createdRecurringExpense, vendor: parsed.data.vendor };
         }
-        await postProductionLedger(tx, {
-          propertyId: session.propertyId,
-          businessDate: parsed.data.date,
-          resourceType: "expense",
-          resourceId: expense.id,
-          description: parsed.data.description,
-          debitAccount: `Expense:${parsed.data.category}`,
-          creditAccount: creditAccountFor(parsed.data.paymentMethod, cashSource, bankAccount),
-          amountCents: parsed.data.amountCents,
-        });
         return {
-          expense: { id: expense.id, ...parsed.data, bankAccountId: bankAccount?.id, bankAccountName: bankAccount?.name, recurring: parsed.data.recurring ?? false, enteredBy: "Hotel Staff" },
+          expense: { id: expense.id, ...parsed.data, bankAccountId: expense.bankAccount?.id, bankAccountName: expense.bankAccount?.name, recurring: parsed.data.recurring ?? false, enteredBy: "Hotel Staff" },
           recurringExpense,
         };
       });

@@ -69,11 +69,13 @@ export async function payOut(tx: Tx, input: {
   propertyId: string; authUserId?: string; source: PaySource; bankAccount?: BankAccount | null; amountCents: number;
   kind: "expense" | "payroll"; resourceType: string; resourceId: string;
   paidTo: string; reason: string; description: string;
+  /** Statement imports retain the bank's transaction date; ordinary calls use today's business date. */
+  businessDate?: string;
 }) {
-  if (input.amountCents <= 0) return { businessDate: await propertyBusinessDate(tx, input.propertyId), paidOutId: null };
+  if (input.amountCents <= 0) return { businessDate: input.businessDate ?? await propertyBusinessDate(tx, input.propertyId), paidOutId: null };
   if (input.source === "bank" && !input.bankAccount) throw new BankAccountError("Choose the bank account the money came from.");
   if (input.source === "drawer") await requireOpenShift(tx, input.propertyId, "pay cash from the Cash Drop drawer (or choose Cash in Safe)");
-  const businessDate = await propertyBusinessDate(tx, input.propertyId);
+  const businessDate = input.businessDate ?? await propertyBusinessDate(tx, input.propertyId);
   let paidOutId: string | null = null;
   if (input.source === "drawer") {
     const [paidOut] = await tx<Array<{ id: string }>>`

@@ -86,6 +86,25 @@ async function handlePOST(request: Request, context: { params: Promise<{ reserva
           returning id
         `;
         await logReservationActivity(tx, session, reservationId, "Deposit", `Security deposit collected · ${money(input.amountCents)} ${input.method}`);
+        const [reservationLabel] = await tx<Array<{ firstName: string; lastName: string; roomNumber: string | null }>>`
+          select g.first_name as "firstName",g.last_name as "lastName",room.number as "roomNumber"
+          from reservations r
+          join guests g on g.id=r.main_guest_id
+          left join reservation_rooms rr on rr.id=${reservationRoomId}::uuid
+          left join rooms room on room.id=rr.room_id
+          where r.id=${reservationId}::uuid and r.property_id=${session.propertyId}::uuid
+        `;
+        await tx`
+          insert into notifications (property_id,type,title,message,resource_type,resource_id)
+          values (
+            ${session.propertyId}::uuid,
+            'SECURITY_DEPOSIT',
+            'Security deposit held',
+            ${reservationLabel ? `${reservationLabel.firstName} ${reservationLabel.lastName}${reservationLabel.roomNumber ? ` · Room ${reservationLabel.roomNumber}` : ""}` : "A reservation has a held security deposit."},
+            'reservation',
+            ${reservationId}::uuid
+          )
+        `;
         // A deposit is a liability, not revenue (FR-REV-001).
         await postProductionLedger(tx, { propertyId: session.propertyId, businessDate: await propertyBusinessDate(tx, session.propertyId), resourceType: "deposit-collect", resourceId: created.id, description: `Security deposit collected · ${input.method}`, debitAccount: holdingAccount(input.method), creditAccount: DEPOSITS_HELD, amountCents: input.amountCents });
       } else {
@@ -123,7 +142,14 @@ async function handlePOST(request: Request, context: { params: Promise<{ reserva
         }
         const deducted = input.deductions.map((deduction) => `${deduction.reason} ${money(deduction.amountCents)}`).join(", ");
         await logReservationActivity(tx, session, reservationId, "Deposit", [deducted ? `Deposit charged · ${deducted}` : "", input.releaseCents ? `Deposit released · ${money(input.releaseCents)}` : ""].filter(Boolean).join(" · "));
-        if (requestedCents === availableCents) await tx`update security_deposits set status='settled',updated_at=now() where id=${deposit.id}::uuid`;
+        if (requestedCents === availableCents) {
+          await tx`update security_deposits set status='settled',updated_at=now() where id=${deposit.id}::uuid`;
+          await tx`
+            update notifications set resolved_at=now(),read_at=coalesce(read_at,now())
+            where property_id=${session.propertyId}::uuid and type='SECURITY_DEPOSIT'
+              and resource_type='reservation' and resource_id=${reservationId}::uuid and resolved_at is null
+          `;
+        }
       }
       return { ok: true } as const;
     });

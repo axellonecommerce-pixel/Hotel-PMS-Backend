@@ -9,7 +9,7 @@ const tableOrder = [
   "reservation_promotions","room_moves","reservation_activity","loyalty_rewards","loyalty_transactions","loyalty_wallet_passes","lost_found_items","document_sequences","folios","terminal_payments","charges","charge_taxes",
   "house_accounts","house_account_charges","payments","payment_allocations","refunds","folio_transfers",
   "security_deposits","deposit_transactions","invoices","invoice_lines","invoice_payment_allocations","company_credits","business_days","cash_shifts",
-  "cash_drops","cash_shift_transactions","paid_outs","housekeeping_records","maintenance_orders","time_entries","pay_periods","payroll_entries","vendors","expenses",
+  "cash_drops","cash_shift_transactions","paid_outs","housekeeping_records","maintenance_orders","time_entries","pay_periods","payroll_entries","vendors","expenses","bank_statement_imports","bank_statement_transactions","expense_category_rules",
   "recurring_expenses","night_audit_runs","report_definitions","guest_import_jobs","backup_jobs","retention_tombstones","notifications","attachments",
   "change_events","ledger_entries","cash_movements",
 ] as const;

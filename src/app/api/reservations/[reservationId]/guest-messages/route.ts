@@ -6,12 +6,14 @@ import { logReservationActivity } from "@/server/activity/reservation-activity";
 import { propertyAccessResponse, requirePropertySession } from "@/server/auth/property-session";
 import { hasProductionDatabase, productionSql } from "@/server/db/production";
 import { withRequestContext } from "@/server/db/request-context";
+import { guestEmailFrom, sendEmail } from "@/server/email/delivery";
 import { withIdempotency } from "@/server/http/idempotency";
 import { hashFolioToken } from "@/server/guest-messages/folio-links";
 
 /**
  * Send to Guest: the front desk sends the guest their folio and/or a Google
- * review request by text or email from its own device (Messages / Mail app).
+ * review request. Email is delivered by the PMS; text opens Messages because
+ * a browser cannot silently send an SMS from the guest-service phone number.
  *
  * POST makes a private folio link (a copy of the folio exactly as printed,
  * kept for life) and records the send on the reservation's activity.
@@ -27,6 +29,13 @@ const sendSchema = z.object({
 }).refine((value) => value.reviewRequest || (value.folioId && value.documentHtml), { message: "Choose the folio, the review request, or both." })
   .refine((value) => !value.folioId || value.documentHtml, { message: "The folio copy is missing." });
 
+const emailSchema = z.object({
+  action: z.literal("send_email"),
+  to: z.string().trim().email().max(320),
+  subject: z.string().trim().min(1).max(200),
+  body: z.string().min(1).max(20_000),
+});
+
 const reservationIdOf = (context: { params: Promise<{ reservationId: string }> }) => context.params.then(({ reservationId }) => reservationId);
 
 /** Where guests open folio links: this API's own address, unless set. */
@@ -39,7 +48,36 @@ async function routePOST(request: Request, context: { params: Promise<{ reservat
     const session = await requirePropertySession(request, "folios.manage");
     const reservationId = await reservationIdOf(context);
     if (!z.string().uuid().safeParse(reservationId).success) return Response.json({ error: "A valid reservation is required." }, { status: 400 });
-    const parsed = sendSchema.safeParse(await request.json().catch(() => null));
+    const payload = await request.json().catch(() => null);
+    if (payload && typeof payload === "object" && (payload as { action?: unknown }).action === "send_email") {
+      const parsedEmail = emailSchema.safeParse(payload);
+      if (!parsedEmail.success) return Response.json({ error: parsedEmail.error.issues[0]?.message ?? "Enter a valid guest email." }, { status: 400 });
+      if (!hasProductionDatabase()) return Response.json({ error: "The PMS database is unavailable." }, { status: 503 });
+      const sql = productionSql();
+      const [reservation] = await sql<Array<{ id: string }>>`
+        select id from reservations where id=${reservationId}::uuid and property_id=${session.propertyId}::uuid
+      `;
+      if (!reservation) return Response.json({ error: "The reservation was not found." }, { status: 404 });
+      const from = guestEmailFrom();
+      if (!process.env.RESEND_API_KEY?.trim() || !from) {
+        return Response.json({ error: "Direct email is not configured. Ask an owner to configure the guest email sender." }, { status: 503 });
+      }
+      try {
+        await sendEmail(parsedEmail.data.to, parsedEmail.data.subject, parsedEmail.data.body, { from });
+      } catch (error) {
+        console.error("Guest email delivery failed", error);
+        return Response.json({ error: "The email provider could not deliver this message. Try again or use the email-app fallback." }, { status: 502 });
+      }
+      // The provider already accepted the message. A logging problem must not
+      // turn this into a failed response that staff could retry and duplicate.
+      try {
+        await logReservationActivity(sql, session, reservationId, "Folio", `Email sent directly to ${parsedEmail.data.to}`);
+      } catch (error) {
+        console.error("Guest email was sent but its reservation activity could not be recorded", error);
+      }
+      return Response.json({ sent: true });
+    }
+    const parsed = sendSchema.safeParse(payload);
     if (!parsed.success) return Response.json({ error: parsed.error.issues[0]?.message ?? "Choose what to send." }, { status: 400 });
     if (!hasProductionDatabase()) return Response.json({ error: "The PMS database is unavailable." }, { status: 503 });
     const input = parsed.data;
@@ -64,7 +102,7 @@ async function routePOST(request: Request, context: { params: Promise<{ reservat
       }
       const what = [folioUrl ? "Folio link" : "", input.reviewRequest ? "Google review request" : ""].filter(Boolean).join(" and ");
       const how = input.channels.map((channel) => channel === "sms" ? "text" : "email").join(" and ");
-      await logReservationActivity(tx, session, reservationId, "Folio", `${what} prepared for the guest by ${how} (opened in this device's ${input.channels.length > 1 ? "Messages and Mail apps" : input.channels[0] === "sms" ? "Messages app" : "Mail app"})`);
+      await logReservationActivity(tx, session, reservationId, "Folio", `${what} prepared for the guest by ${how}`);
       return { folioUrl } as const;
     });
     if ("error" in result) return Response.json({ error: result.error }, { status: result.status });
