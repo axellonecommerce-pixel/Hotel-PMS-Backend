@@ -4,7 +4,6 @@ import { propertyAccessResponse, requirePropertySession } from "@/server/auth/pr
 import { hasProductionDatabase, productionSql } from "@/server/db/production";
 import { recordChange } from "@/server/realtime/change-events";
 import { profileDate } from "@/server/guests/profile-dates";
-import { ensureLoyaltyMembership } from "@/server/loyalty/service";
 import { deletePrivateFiles } from "@/server/storage/private-files";
 import { withRequestContext } from "@/server/db/request-context";
 
@@ -335,11 +334,6 @@ async function routePATCH(request: Request) {
             }
           }
         }
-        await ensureLoyaltyMembership(tx, {
-          propertyId: session.propertyId,
-          guestId: input.guestId,
-          actorAuthUserId: session.authUserId,
-        });
       }
       return true;
     });
@@ -378,7 +372,6 @@ async function routePOST(request: Request) {
             if (row.dateOfBirth !== undefined) preferences.dateOfBirth = row.dateOfBirth;
             if (row.idExpires !== undefined) preferences.idExpires = row.idExpires;
             await tx`update guests set first_name=${row.firstName},last_name=${row.lastName},phone=${row.phone?.replace(/\D/g, "") || null},email=${row.email || null},address=${tx.json(address)},remarks=case when ${notes} is null then remarks else ${notes} end,guest_status=${existing.guestStatus === "do_not_rent" ? "do_not_rent" : storedStatus(row.status ?? "New")},room_preferences=${tx.json(preferences as never)},updated_at=now() where id=${existing.guestId}::uuid and property_id=${session.propertyId}::uuid`;
-            await ensureLoyaltyMembership(tx, { propertyId: session.propertyId, guestId: existing.guestId, actorAuthUserId: session.authUserId });
             return { guestId: existing.guestId, merged: true };
           }
         }
@@ -389,7 +382,6 @@ async function routePOST(request: Request) {
         `;
         if (row.idType && row.idNumber?.trim()) {
           await tx`insert into guest_identities (property_id,guest_id,id_type,id_number,normalized_id_number,delete_after) values (${session.propertyId}::uuid,${guest.id}::uuid,${row.idType},${row.idNumber},${normalizedId(row.idNumber)},'9999-12-31T00:00:00Z'::timestamptz) on conflict (property_id,id_type,normalized_id_number) do update set guest_id=excluded.guest_id,id_number=excluded.id_number,deleted_at=null,captured_at=now(),delete_after=excluded.delete_after`;
-          await ensureLoyaltyMembership(tx, { propertyId: session.propertyId, guestId: guest.id, actorAuthUserId: session.authUserId });
         }
         return { guestId: guest.id };
       });
@@ -417,15 +409,9 @@ async function routePOST(request: Request) {
               address=${tx.json(address)},remarks=coalesce(${row.notes || null},remarks),updated_at=now()
             where id=${identity.guestId}::uuid and property_id=${session.propertyId}::uuid
           `;
-          await ensureLoyaltyMembership(tx, {
-            propertyId: session.propertyId,
-            guestId: identity.guestId,
-            actorAuthUserId: session.authUserId,
-          });
         } else {
           const [guest] = await tx<Array<{ id: string }>>`insert into guests (property_id,first_name,last_name,phone,address,remarks,guest_status) values (${session.propertyId}::uuid,${row.firstName},${row.lastName},${row.phone?.replace(/\D/g, "") || null},${tx.json(address)},${row.notes || null},'active') returning id`;
           await tx`insert into guest_identities (property_id,guest_id,id_type,id_number,normalized_id_number,delete_after) values (${session.propertyId}::uuid,${guest.id}::uuid,${row.idType},${row.driverLicenseNumber},${idNumber},'9999-12-31T00:00:00Z'::timestamptz) on conflict (property_id,id_type,normalized_id_number) do update set guest_id=excluded.guest_id,id_number=excluded.id_number,deleted_at=null,captured_at=now(),delete_after=excluded.delete_after`;
-          await ensureLoyaltyMembership(tx, { propertyId: session.propertyId, guestId: guest.id, actorAuthUserId: session.authUserId });
         }
       }
     });

@@ -122,10 +122,9 @@ async function creditCompletedStays(
 }
 
 /**
- * Assign a stable, searchable member ID to an identified guest. Repeated
- * scans and concurrent saves return the same membership. Completed paid
- * stays are reconciled once, so a guest identified after earlier stays does
- * not lose their earned nights.
+ * Assign a stable, searchable member ID after staff explicitly enroll a guest.
+ * Concurrent enrollment attempts return the same membership. Completed paid
+ * stays are reconciled once, so an enrolled guest does not lose earlier stays.
  */
 export async function ensureLoyaltyMembership(
   tx: TransactionSql,
@@ -253,16 +252,9 @@ export async function syncReservationLoyalty(
     select lm.id from reservations r join loyalty_memberships lm on lm.guest_id=r.main_guest_id and lm.property_id=r.property_id
     where r.id=${input.reservationId}::uuid and r.property_id=${input.propertyId}::uuid
   `;
-  if (!knownMember) {
-    const [reservation] = await tx<Array<{ guestId: string }>>`
-      select main_guest_id as "guestId" from reservations where id=${input.reservationId}::uuid and property_id=${input.propertyId}::uuid
-    `;
-    if (reservation) await ensureLoyaltyMembership(tx, {
-      propertyId: input.propertyId,
-      guestId: reservation.guestId,
-      actorAuthUserId: input.actorAuthUserId,
-    });
-  }
+  // Checkout only reconciles an existing membership. Guest creation, ID
+  // scanning, imports and stays must never opt somebody into loyalty.
+  if (!knownMember) return { changed: false, issued: 0 };
   const [row] = await tx<Array<{
     membershipId: string;
     programId: string;

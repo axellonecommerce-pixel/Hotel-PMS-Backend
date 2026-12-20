@@ -25,4 +25,20 @@ describe("bank statement parsing", () => {
     const rows = parseStatementPdfText("Statement period December 2026\n12/15 Hotel Supply (42.10)");
     expect(rows[0]).toMatchObject({ date: "2026-12-15", amountCents: 4210, direction: "debit" });
   });
+
+  test("reads Bank of Baroda rows with Indian amounts, Cr balances, and continuation lines", () => {
+    const rows = parseStatementPdfText(`Statement of account for the period of 01-04-2024 to 30-04-2024
+DATE PARTICULARS CHQ.NO. WITHDRAWALS DEPOSITS BALANCE
+01-04-24 OPENING BALANCE 81,577.00Cr
+02-04-24 DIGITA-MUMBAI/ 51,900.00 1,33,477.00Cr
+NEFT-IDIBH24093186190-Jani Varshaben
+03-04-24 MBK/4095612141 61214164 5,000.00 1,28,477.00Cr
+MBK/409561214164/16:00:06/faruk bhai
+transaction(s) in the statement are correct.`);
+    expect(rows).toHaveLength(2);
+    expect(rows[0]).toMatchObject({ date: "2024-04-02", amountCents: 5_190_000, direction: "credit" });
+    expect(rows[0]?.description).toContain("Jani Varshaben");
+    expect(rows[1]).toMatchObject({ date: "2024-04-03", amountCents: 500_000, direction: "debit" });
+    expect(rows[1]?.description).toBe("MBK/4095612141 61214164 MBK/409561214164/16:00:06/faruk bhai");
+  });
 });

@@ -35,6 +35,11 @@ export type EmailBooking = {
   children: number;
   rooms: number;
   roomTypeName?: string;
+  bookedAt?: string;
+  ratePlan?: string;
+  rateCode?: string;
+  specialRequest?: string;
+  paymentInstructions?: string;
   /** One price per night for one room, before tax. */
   nightlyRatesCents: number[];
   /** Room rent for the whole stay (all rooms) before tax, as the email states it. */
@@ -281,7 +286,9 @@ function readExpedia(text: string, subject: string): EmailBooking | null {
   const nights = checkIn && checkout ? nightsBetween(checkIn, checkout) : 0;
 
   // "Standard Room, 1 King Bed - Standard Rate": the room, without the rate plan.
-  const roomTypeName = after(text, String.raw`Room\s+Type\s+Name`)?.replace(/\s+-\s+[^-]*\brate\b[^-]*$/i, "").trim();
+  const roomTypeLine = after(text, String.raw`Room\s+Type\s+Name`);
+  const roomTypeName = roomTypeLine?.replace(/\s+-\s+[^-]*\brate\b[^-]*$/i, "").trim();
+  const ratePlan = /\s+-\s+(.+\brate\b[^-]*)$/i.exec(roomTypeLine ?? "")?.[1]?.trim();
   // Nightly prices sit between "Daily Rate" and the extra charges and taxes.
   const rateBlock = /Daily\s+Rate([\s\S]*?)(?:Extra\s+Person|Taxes|Extra\s+Charges|Total(?:\s+Cost)?\s*:)/i.exec(text)?.[1] ?? "";
   const listed = [...rateBlock.replace(/Rate\s+Code[^\n]*/gi, "").matchAll(/([\d,]+\.\d{2})/g)].map((match) => cents(match[1])!);
@@ -323,6 +330,11 @@ function readExpedia(text: string, subject: string): EmailBooking | null {
     children,
     rooms: 1,
     roomTypeName: roomTypeName || undefined,
+    bookedAt: after(text, String.raw`Booked\s+on`, String.raw`([^\n]+)`),
+    ratePlan,
+    rateCode: after(text, String.raw`Rate\s+Code`, String.raw`([^\n]+)`)?.replace(/\s+(?:Extra\s+Charges|Taxes?|Total(?:\s+Cost)?)\s*:.*$/i, "").trim(),
+    specialRequest: /Special\s+Request\s*([\s\S]*?)(?=Daily\s+Rate|Billing\s+Details|Notes\s*&\s*Instructions|$)/i.exec(text)?.[1]?.replace(/\s+/g, " ").trim() || undefined,
+    paymentInstructions: after(text, String.raw`Payment\s+Instructions`, String.raw`([^\n]+)`),
     nightlyRatesCents,
     subtotalCents,
     taxCents,

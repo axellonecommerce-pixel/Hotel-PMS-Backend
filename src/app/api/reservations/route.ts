@@ -212,6 +212,11 @@ export const onlineBookingSchema = z.object({
   channelConfirmation: z.string().max(120).optional(),
   /** The room category the guest booked online. */
   roomTypeName: z.string().max(120).optional(),
+  bookedAt: z.string().max(80).optional(),
+  ratePlan: z.string().max(120).optional(),
+  rateCode: z.string().max(80).optional(),
+  specialRequest: z.string().max(1000).optional(),
+  paymentInstructions: z.string().max(500).optional(),
   /** False until staff confirm or change the PMS room type (the online category did not match one). */
   roomTypeConfirmed: z.boolean(),
   rooms: z.number().int().positive().max(50),

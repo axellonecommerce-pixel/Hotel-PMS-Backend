@@ -38,8 +38,6 @@ async function routePATCH(request: Request) {
 
 const addSchema = z.object({
   messageId: z.string().min(1),
-  firstName: z.string().trim().max(120).optional(),
-  lastName: z.string().trim().max(120).optional(),
   roomTotalCents: z.number().int().positive().max(100_000_000).optional(),
   paymentStatus: z.enum(["Guest Pays Hotel", "Paid Online", "Virtual Card Pending"]).optional(),
 });

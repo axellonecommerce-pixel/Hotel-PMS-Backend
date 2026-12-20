@@ -231,6 +231,8 @@ Please bill only the nights booked by Expedia to the virtual card. The guest is 
       provider: "Expedia", kind: "new", confirmation: "2601000002", firstName: "Albert", lastName: "Sample",
       email: "xyz789@m.expediapartnercentral.com", checkIn: "2026-11-14", checkout: "2026-11-15", adults: 2, children: 0,
       roomTypeName: "Standard Room, 1 King Bed", nightlyRatesCents: [5903], taxCents: 590, totalCents: 6493, paidCents: 6493, virtualCard: true,
+      bookedAt: "Nov 12, 2026 2:23 PM PST", ratePlan: "Standard Rate", rateCode: "Standalone",
+      paymentInstructions: "Expedia collects payment from traveler: Hotel charges virtual card.",
     });
     expect(booking?.phone).toBe("2095550111");
   });

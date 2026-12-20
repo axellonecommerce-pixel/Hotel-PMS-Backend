@@ -129,13 +129,82 @@ export function parseStatementOfx(text: string): ParsedStatementTransaction[] {
 export function parseStatementPdfText(text: string): ParsedStatementTransaction[] {
   const transactions: ParsedStatementTransaction[] = [];
   const statementYear = /\b(20\d{2})\b/.exec(text)?.[1] ?? String(new Date().getUTCFullYear());
-  for (const line of text.split(/\r?\n/).map((value) => value.replace(/\s+/g, " ").trim()).filter(Boolean)) {
-    const match = /^(\d{1,2}[/-]\d{1,2}(?:[/-]\d{2,4})?|\d{4}[/-]\d{1,2}[/-]\d{1,2})\s+(.+?)\s+(-?\(?[$]?\d[\d,]*\.\d{2}\)?)$/.exec(line);
-    if (!match) continue;
-    const date = isoDate(/^\d{1,2}[/-]\d{1,2}$/.test(match[1]!) ? `${match[1]}/${statementYear}` : match[1]);
-    const amount = moneyCents(match[3]);
-    if (!date || amount === undefined || amount === 0) continue;
-    transactions.push({ date, description: match[2]!, amountCents: Math.abs(amount), direction: amount < 0 || /^\(/.test(match[3]!) ? "debit" : "credit", raw: { line } });
+  const lines = text.split(/\r?\n/).map((value) => value.replace(/\s+/g, " ").trim()).filter(Boolean);
+  const datedRow = /^(\d{1,2}[/-]\d{1,2}(?:[/-]\d{2,4})?|\d{4}[/-]\d{1,2}[/-]\d{1,2})\s+(.+)$/;
+  const balanceAtEnd = /(-?\(?[$₹]?\d[\d,]*\.\d{2}\)?)(Cr|Dr)\s*$/i;
+  const amountAtEnd = /(-?\(?[$₹]?\d[\d,]*\.\d{2}\)?)\s*$/;
+  const noise = /^(?:-+|BANK OF |MANDLI DUNGARPUR|A\/C (?:Name|Number)|Address\s*:|City\s*:|DATE PARTICULARS|Statement of account|Page \d+ of \d+|Page (?:No|Total)|Grand Total|As On |ClrBal:|Note:|Unless the constituent|returning on the basis|within \d+ days|transaction\(s\) in the statement are correct|https?:\/\/|\d{1,2}-\d{1,2}-\d{2,4}\s+https?:\/\/|HELPLINE|BRANCH PHONE|MICR CODE|Scheme Description|Joint Holders|Nomination Flag|CKYC Number|Tel No\.|ABBREVIATIONS USED|Pending penal charges|This is a computer generated statement|\*+END OF STATEMENT|We are committed|commitment to customers|For details please|Please contact your branch|to get transaction alerts|Retd -|EC -|SP -|INT -|OBC -|DAUE -)/i;
+  const pdfDate = (raw: string) => {
+    // Bank PDFs commonly use DD-MM-YY, while CSV exports in this product are
+    // US-oriented. An unambiguous hyphenated PDF date is therefore read day
+    // first; slash dates keep the existing parser's MM/DD behavior.
+    const dayFirst = /^(\d{1,2})-(\d{1,2})-(\d{2,4})$/.exec(raw);
+    if (!dayFirst) return isoDate(/^\d{1,2}[/-]\d{1,2}$/.test(raw) ? `${raw}/${statementYear}` : raw);
+    const year = dayFirst[3]!.length === 2 ? 2000 + Number(dayFirst[3]) : Number(dayFirst[3]);
+    return isoDate(`${year}-${dayFirst[2]}-${dayFirst[1]}`);
+  };
+
+  let previousBalance: number | undefined;
+  let pending: ParsedStatementTransaction | undefined;
+  const commit = () => {
+    if (!pending) return;
+    pending.description = pending.description.replace(/\s+/g, " ").trim();
+    if (pending.description) transactions.push(pending);
+    pending = undefined;
+  };
+
+  for (const line of lines) {
+    if (noise.test(line)) continue;
+    const row = datedRow.exec(line);
+    if (!row) {
+      if (pending) {
+        pending.description = `${pending.description} ${line}`;
+        pending.raw.line = `${pending.raw.line}\n${line}`;
+      }
+      continue;
+    }
+
+    commit();
+    const rawDate = row[1]!;
+    const date = pdfDate(rawDate);
+    const rest = row[2]!;
+    const balanceMatch = balanceAtEnd.exec(rest);
+    if (!date || !balanceMatch) continue;
+
+    const balanceMagnitude = moneyCents(balanceMatch[1]);
+    if (balanceMagnitude === undefined) continue;
+    const balance = Math.abs(balanceMagnitude) * (balanceMatch[2]!.toLowerCase() === "dr" ? -1 : 1);
+    const beforeBalance = rest.slice(0, balanceMatch.index).trim();
+    const amountMatch = amountAtEnd.exec(beforeBalance);
+    const statedAmount = moneyCents(amountMatch?.[1]);
+    const delta = previousBalance === undefined ? undefined : balance - previousBalance;
+    previousBalance = balance;
+
+    // Some bank PDFs begin with an opening-balance row. It establishes the
+    // balance needed to understand later withdrawal/deposit columns, but is
+    // not itself a transaction.
+    if (delta === undefined || delta === 0 || statedAmount === undefined || statedAmount === 0) continue;
+    const amountCents = Math.abs(statedAmount);
+    // Running-balance movement is more reliable than the flattened PDF's
+    // visual withdrawal/deposit column. A small mismatch is allowed for PDFs
+    // whose first row includes a brought-forward balance.
+    const direction: StatementDirection = delta < 0 ? "debit" : "credit";
+    const description = beforeBalance.slice(0, amountMatch!.index).trim();
+    if (!description || amountCents <= 0) continue;
+    pending = { date, description, amountCents, direction, raw: { line } };
+  }
+  commit();
+  // Simpler PDFs put one signed amount at the end of each row and do not
+  // include a running balance. Preserve support for those exports.
+  if (!transactions.length) {
+    for (const line of lines) {
+      const match = /^(\d{1,2}[/-]\d{1,2}(?:[/-]\d{2,4})?|\d{4}[/-]\d{1,2}[/-]\d{1,2})\s+(.+?)\s+(-?\(?[$₹]?\d[\d,]*\.\d{2}\)?)$/.exec(line);
+      if (!match) continue;
+      const date = pdfDate(match[1]!);
+      const amount = moneyCents(match[3]);
+      if (!date || amount === undefined || amount === 0) continue;
+      transactions.push({ date, description: match[2]!, amountCents: Math.abs(amount), direction: amount < 0 || /^\(/.test(match[3]!) ? "debit" : "credit", raw: { line } });
+    }
   }
   if (!transactions.length) throw new Error("The PDF text did not contain recognizable transaction rows. Export CSV, OFX, or QFX from the bank for the most reliable import.");
   return transactions;

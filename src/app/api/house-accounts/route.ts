@@ -14,6 +14,7 @@ const createSchema = z.object({
   notes: z.string().trim().max(500).optional(),
 });
 const updateSchema = z.object({ id: z.string().uuid(), action: z.enum(["close", "reopen"]) });
+const deleteSchema = z.object({ id: z.string().uuid() });
 
 const houseAccountBalance = `(
   coalesce((select sum(c.amount_cents) from house_account_charges c where c.house_account_id=ha.id and c.status='posted'),0)
@@ -74,9 +75,39 @@ async function routePATCH(request: Request) {
   }
 }
 
+/** Delete only an unused account. Accounts with financial history remain in
+ * the audit trail and can be closed instead. */
+async function routeDELETE(request: Request) {
+  try {
+    const session = await requirePropertySession(request, "folios.manage");
+    const parsed = deleteSchema.safeParse(await request.json().catch(() => null));
+    if (!parsed.success) return Response.json({ error: "Choose a house account to delete." }, { status: 400 });
+    const result = await productionSql().begin(async (tx) => {
+      const [account] = await tx<Array<{ id: string; balanceCents: number; charges: number; payments: number }>>`
+        select ha.id, ${tx.unsafe(houseAccountBalance)} as "balanceCents",
+          (select count(*)::int from house_account_charges c where c.house_account_id=ha.id) as charges,
+          (select count(*)::int from payments p where p.house_account_id=ha.id) as payments
+        from house_accounts ha
+        where ha.id=${parsed.data.id}::uuid and ha.property_id=${session.propertyId}::uuid
+        for update
+      `;
+      if (!account) return "missing" as const;
+      if (account.balanceCents !== 0 || account.charges > 0 || account.payments > 0) return "history" as const;
+      await tx`delete from house_accounts where id=${account.id}::uuid and property_id=${session.propertyId}::uuid`;
+      return "deleted" as const;
+    });
+    if (result === "missing") return Response.json({ error: "House account not found." }, { status: 404 });
+    if (result === "history") return Response.json({ error: "This account has financial history and cannot be deleted. Settle its balance and close it instead." }, { status: 409 });
+    return Response.json({ deleted: true });
+  } catch (error) {
+    return propertyAccessResponse(error);
+  }
+}
+
 /** Repeated with the same Idempotency-Key (double tap, retry), it runs once. */
 export const POST = withRequestContext(withIdempotency(handlePOST));
 
 /** Each request gets its own context (who is acting, for the audit log). */
 export const GET = withRequestContext(routeGET);
 export const PATCH = withRequestContext(routePATCH);
+export const DELETE = withRequestContext(routeDELETE);
