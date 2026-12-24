@@ -61,7 +61,9 @@ export type EmailBooking = {
 export function removeCardDetails(text: string) {
   return text
     .split(/\r?\n/)
-    .filter((line) => !/(card\s*(number|no\b|expir|exp\b|holder|type)|name\s+on\s+card|cvv|cvc|security\s+code|validation\s+code|verification\s+code|expiration\s+date|expiry\s+date|valid\s+thru)/i.test(line))
+    // Gmail sometimes flattens several table cells onto one line. Preserve
+    // the reservation cells before a card field instead of dropping that line.
+    .map((line) => line.split(/(?:card\s*(?:number|no\b|expir|exp\b|holder|type)|name\s+on\s+card|cvv|cvc|security\s+code|validation\s+code|verification\s+code|expiration\s+date|expiry\s+date|valid\s+thru)/i)[0] ?? "")
     .join("\n")
     // Any 13–19 digit run (with spaces or dashes) that slipped through.
     .replace(/\b\d(?:[ -]?\d){12,18}\b/g, "[card removed]");
@@ -255,11 +257,15 @@ function expediaGuestName(lines: string[]) {
   }
 
   const full = valueAfter(/\b(?:Guest\s+Name|Primary\s+Guest|Traveler\s+Name|Customer\s+Name|Guest(?!\s+(?:Email|Phone)))\s*:\s*/i);
-  if (!full?.value) return { lineIndex: -1, name: "" };
-  const commaName = /^([^,]+),\s*(.+)$/.exec(full.value);
+  // Gmail can render Expedia table labels without their colons. Search the
+  // reservation details nearest the ID, not the later billing instructions.
+  const noColon = !full?.value ? valueAfter(/^(?:Guest\s+Name|Primary\s+Guest|Traveler\s+Name|Customer\s+Name|Guest)\s+$/i) : undefined;
+  const chosen = full?.value ? full : noColon;
+  if (!chosen?.value) return { lineIndex: -1, name: "" };
+  const commaName = /^([^,]+),\s*(.+)$/.exec(chosen.value);
   return {
-    lineIndex: full.lineIndex,
-    name: commaName ? `${commaName[2]} ${commaName[1]}` : full.value,
+    lineIndex: chosen.lineIndex,
+    name: commaName ? `${commaName[2]} ${commaName[1]}` : chosen.value,
   };
 }
 

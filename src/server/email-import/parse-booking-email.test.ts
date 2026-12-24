@@ -245,6 +245,19 @@ Please bill only the nights booked by Expedia to the virtual card. The guest is 
     expect(booking).toMatchObject({ firstName: "Albert", lastName: "Sample", nightlyRatesCents: [5903], taxCents: 590, totalCents: 6493, virtualCard: true });
   });
 
+  test("Expedia Partner Central: keeps guest details when Gmail flattens card cells onto the same line", () => {
+    const text = virtualCardEmail.replace(
+      "Reservation ID: 2601000002 Guest: Albert Sample Booked on: Nov 12, 2026 2:23 PM PST",
+      "Reservation ID: 2601000002 Guest: Albert Sample Booked on: Nov 12, 2026 2:23 PM PST Card Holder Name virtual card Card Number 4111-1111-1111-1111 Validation Code 123",
+    );
+    const cleaned = removeCardDetails(text);
+    expect(cleaned).toContain("Guest: Albert Sample");
+    expect(cleaned).not.toMatch(/Card Holder|4111|Validation Code|\b123\b/);
+    expect(parseBookingEmail({ subject: "Expedia - New Booking - Arriving on 14 Nov 2026", text: cleaned })).toMatchObject({
+      confirmation: "2601000002", firstName: "Albert", lastName: "Sample",
+    });
+  });
+
   test("Expedia Partner Central: reads Guest Name and Traveler Name templates", () => {
     const guestName = parseBookingEmail({
       subject: expediaSubject,
