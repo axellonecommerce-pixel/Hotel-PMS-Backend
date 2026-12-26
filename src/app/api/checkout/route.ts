@@ -156,8 +156,10 @@ async function handlePOST(request: Request) {
         where reservation_id=${reservation.id}::uuid and status <> 'checked_out'
       `;
       let invoiceId: string | null = null;
+      let version: number | undefined;
       if (remaining.count === 0) {
-        await tx`update reservations set status='checked_out', updated_at=now() where id=${reservation.id}::uuid`;
+        // A new version, so a screen opened before checkout cannot save over it.
+        [{ version }] = await tx<Array<{ version: number }>>`update reservations set status='checked_out', version=version+1, updated_at=now() where id=${reservation.id}::uuid returning version`;
         if (reservation.companyId) {
           const businessDate = await propertyBusinessDate(tx, session.propertyId);
           const [company] = await tx<Array<{ name: string; paymentTermsDays: number }>>`
@@ -195,7 +197,7 @@ async function handlePOST(request: Request) {
       }
       const checkedOutNumbers = await tx<Array<{ number: string }>>`select room.number from reservation_rooms rr join rooms room on room.id=rr.room_id where rr.id in ${tx(input.reservationRoomIds)} order by room.number`;
       await logReservationActivity(tx, session, reservation.id, "Status", `Checked out${checkedOutNumbers.length ? ` · Room ${checkedOutNumbers.map((room) => room.number).join(", ")}` : ""}${remaining.count ? ` · ${remaining.count} room(s) still in house` : ""}`);
-      return { checkedOutRoomIds: input.reservationRoomIds, reservationCheckedOut: remaining.count === 0, invoiceId };
+      return { checkedOutRoomIds: input.reservationRoomIds, reservationCheckedOut: remaining.count === 0, invoiceId, version };
     });
     await recordChange({
       propertyId: session.propertyId,

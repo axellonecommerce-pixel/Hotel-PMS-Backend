@@ -5,7 +5,8 @@
  * always counts for that shift, even when the Night Audit moved the business
  * date in the middle of the shift. Rooms whose cleaning time falls outside
  * every shift of that housekeeper (marked clean after clock-out, or entered by
- * hand) count for the shift on the same service date.
+ * hand) count for the shift on the same service date; when she worked more
+ * than one shift that day, for the last one only, so no room counts twice.
  *
  * `te` must be the time_entries alias in the outer query. Used with `unsafe`,
  * so it must stay free of user input.
@@ -20,6 +21,9 @@ export const roomsCleanedWhere = (te = "te") => `
     or (h.service_date=${te}.work_date and not exists (
       select 1 from time_entries other
       where other.employee_id=h.housekeeper_employee_id and other.id<>${te}.id and ${shiftWindow("other")}
+    ) and not exists (
+      select 1 from time_entries later
+      where later.employee_id=${te}.employee_id and later.work_date=${te}.work_date and (later.clock_in_at, later.id) > (${te}.clock_in_at, ${te}.id)
     ))
   )`;
 

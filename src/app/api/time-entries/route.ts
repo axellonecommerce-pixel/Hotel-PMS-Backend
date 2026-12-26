@@ -1,6 +1,8 @@
 import type { Sql, TransactionSql } from "postgres";
 import { z } from "zod";
 
+import { shiftDayOffsets } from "@/server/payroll/shift-times";
+
 import { propertyAccessResponse, requirePropertySession } from "@/server/auth/property-session";
 import { hasProductionDatabase, productionSql } from "@/server/db/production";
 import { withRequestContext } from "@/server/db/request-context";
@@ -8,6 +10,8 @@ import { roomsCleanedCountSql, roomsCleanedListSql, roomsCleanedWhere } from "@/
 
 const timeSchema = z.string().regex(/^([01]\d|2[0-3]):[0-5]\d$/);
 const entrySchema = z.object({
+  // The entry being changed; without it a new shift is added (an employee may work several shifts a day).
+  id: z.string().uuid().optional(),
   employeeName: z.string().trim().min(1).max(200),
   workDate: z.string().regex(/^\d{4}-\d{2}-\d{2}$/),
   clockIn: timeSchema,
@@ -72,28 +76,50 @@ async function routePOST(request: Request) {
     if (!parsed.success) return Response.json({ error: "Time entry details are invalid." }, { status: 400 });
     if (!hasProductionDatabase()) return Response.json({ error: "Production database is unavailable." }, { status: 503 });
     const input = parsed.data;
-    if (input.clockOut && input.clockOut <= input.clockIn) return Response.json({ error: "Clock-out must be later than clock-in." }, { status: 400 });
-    if ((input.breakStart || input.breakEnd) && (!input.breakStart || !input.breakEnd || input.breakEnd <= input.breakStart)) return Response.json({ error: "Break end must be later than break start." }, { status: 400 });
+    // A time earlier than clock-in is the next morning (a night shift).
+    const offsets = shiftDayOffsets(input);
+    if ("error" in offsets) return Response.json({ error: offsets.error }, { status: 400 });
     const zone = await propertyZone(session.propertyId);
     const entry = await productionSql().begin(async (tx) => {
       const [employee] = await tx<Array<{ id: string }>>`
         select id from employees where property_id=${session.propertyId}::uuid and active=true and lower(name)=lower(${input.employeeName}) limit 1 for update
       `;
       if (!employee) return null;
-      const [timeEntry] = await tx<Array<{ id: string }>>`
-        insert into time_entries (property_id,employee_id,work_date,clock_in_at,clock_out_at,break_start_at,break_end_at,lunch_taken,break_minutes,correction_note)
-        values (
-          ${session.propertyId}::uuid,${employee.id}::uuid,${input.workDate},
-          (${input.workDate}::date + ${input.clockIn}::time) at time zone ${zone}::text,
-          case when ${input.clockOut ?? null}::text is null then null else (${input.workDate}::date + ${input.clockOut ?? null}::time) at time zone ${zone}::text end,
-          case when ${input.breakStart ?? null}::text is null then null else (${input.workDate}::date + ${input.breakStart ?? null}::time) at time zone ${zone}::text end,
-          case when ${input.breakEnd ?? null}::text is null then null else (${input.workDate}::date + ${input.breakEnd ?? null}::time) at time zone ${zone}::text end,
-          ${Boolean(input.breakStart && input.breakEnd)},${input.breakMinutes},${input.correctionNote ?? null}
-        )
-        on conflict (employee_id,work_date) do update set
-          clock_in_at=excluded.clock_in_at,clock_out_at=excluded.clock_out_at,break_start_at=excluded.break_start_at,break_end_at=excluded.break_end_at,lunch_taken=excluded.lunch_taken,break_minutes=excluded.break_minutes,correction_note=excluded.correction_note
-        returning id
+      // Each time as an instant in the motel's time zone, on the work date or the morning after.
+      const instant = (time: string | undefined, days: number) => time
+        ? tx`((${input.workDate}::date + ${days}::int) + ${time}::time) at time zone ${zone}::text`
+        : tx`null::timestamptz`;
+      const clockInAt = instant(input.clockIn, 0);
+      const clockOutAt = instant(input.clockOut, offsets.clockOut);
+      const breakStartAt = instant(input.breakStart, offsets.breakStart);
+      const breakEndAt = instant(input.breakEnd, offsets.breakEnd);
+      // Two shifts of one person cannot overlap (an open shift counts up to 16 hours, as for rooms cleaned).
+      const [overlap] = await tx<Array<{ workDate: string }>>`
+        select o.work_date::text as "workDate" from time_entries o
+        where o.property_id=${session.propertyId}::uuid and o.employee_id=${employee.id}::uuid and o.id is distinct from ${input.id ?? null}::uuid
+          and tstzrange(o.clock_in_at, coalesce(o.clock_out_at, o.clock_in_at + interval '16 hours'))
+            && tstzrange(${clockInAt}, coalesce(${clockOutAt}, ${clockInAt} + interval '16 hours'))
+        limit 1
       `;
+      if (overlap) return { overlap: overlap.workDate };
+      const [timeEntry] = input.id
+        ? await tx<Array<{ id: string; doneAt: string }>>`
+            update time_entries set employee_id=${employee.id}::uuid, work_date=${input.workDate}::date,
+              clock_in_at=${clockInAt}, clock_out_at=${clockOutAt}, break_start_at=${breakStartAt}, break_end_at=${breakEndAt},
+              lunch_taken=${Boolean(input.breakStart && input.breakEnd)}, break_minutes=${input.breakMinutes}, correction_note=${input.correctionNote ?? null}
+            where id=${input.id}::uuid and property_id=${session.propertyId}::uuid
+            returning id, coalesce(clock_out_at, clock_in_at)::text as "doneAt"
+          `
+        : await tx<Array<{ id: string; doneAt: string }>>`
+            insert into time_entries (property_id,employee_id,work_date,clock_in_at,clock_out_at,break_start_at,break_end_at,lunch_taken,break_minutes,correction_note)
+            values (
+              ${session.propertyId}::uuid,${employee.id}::uuid,${input.workDate},
+              ${clockInAt}, ${clockOutAt}, ${breakStartAt}, ${breakEndAt},
+              ${Boolean(input.breakStart && input.breakEnd)},${input.breakMinutes},${input.correctionNote ?? null}
+            )
+            returning id, coalesce(clock_out_at, clock_in_at)::text as "doneAt"
+          `;
+      if (!timeEntry) return { missing: true as const };
       if (input.roomNumbers) {
         const rooms = await tx<Array<{ id: string }>>`select id from rooms where property_id=${session.propertyId}::uuid and number = any(${input.roomNumbers})`;
         const roomIds = rooms.map((room) => room.id);
@@ -105,7 +131,6 @@ async function routePOST(request: Request) {
           where te.id=${timeEntry.id}::uuid and ${tx.unsafe(roomsCleanedWhere("te"))}
             and not (h.room_id = any(${roomIds}::uuid[]))
         `;
-        const completedAt = `${input.workDate}T${input.clockOut ?? input.clockIn}`;
         for (const roomId of roomIds) {
           // Already counted for this shift (e.g. cleaned after the Night Audit moved the date): leave it.
           const [counted] = await tx`
@@ -115,7 +140,7 @@ async function routePOST(request: Request) {
           if (counted) continue;
           await tx`
             insert into housekeeping_records (property_id,room_id,housekeeper_employee_id,service_date,service_type,cleanliness_status,assignment_status,completed_at)
-            values (${session.propertyId}::uuid,${roomId}::uuid,${employee.id}::uuid,${input.workDate}::date,'standard','clean','completed',(${completedAt}::text::timestamp at time zone ${zone}::text))
+            values (${session.propertyId}::uuid,${roomId}::uuid,${employee.id}::uuid,${input.workDate}::date,'standard','clean','completed',${timeEntry.doneAt}::timestamptz)
             on conflict (room_id,service_date) do update set housekeeper_employee_id=excluded.housekeeper_employee_id, assignment_status='completed',
               completed_at=coalesce(housekeeping_records.completed_at, excluded.completed_at),
               cleanliness_status=case when ${input.workDate}::date < current_date then 'clean' else housekeeping_records.cleanliness_status end
@@ -123,10 +148,12 @@ async function routePOST(request: Request) {
         }
       }
       const [saved] = await listEntries(session.propertyId, { db: tx, id: timeEntry.id });
-      return saved;
+      return { saved };
     });
     if (!entry) return Response.json({ error: "Select an active employee from this property." }, { status: 404 });
-    return Response.json({ entry });
+    if ("missing" in entry) return Response.json({ error: "That time entry was not found. Reload and try again." }, { status: 404 });
+    if ("overlap" in entry) return Response.json({ error: `This overlaps another shift of this employee (work date ${entry.overlap}). Change the times or edit that shift.` }, { status: 409 });
+    return Response.json({ entry: entry.saved });
   } catch (error) { return propertyAccessResponse(error); }
 }
 

@@ -1056,6 +1056,22 @@ async function updateProductionReservation(
       const nextArrival = changes.arrivalDate ?? current.arrivalDate;
       const nextDeparture = changes.departureDate ?? current.departureDate;
       if (nextDeparture < nextArrival) throw new ReservationRequestError("Check-out cannot be before check-in.");
+      // Only a stay that is still to come or in house can change its check-out.
+      // A cancelled, no-show or checked-out stay would get nights (and revenue)
+      // back; an in-house guest cannot leave on a day the night audit closed.
+      if (nextDeparture !== current.departureDate) {
+        if (current.status !== "reserved" && current.status !== "checked_in") {
+          throw new ReservationRequestError("The check-out date can only change for a reserved or in-house stay.", 409);
+        }
+        if (current.status === "checked_in") {
+          const businessDate = await propertyBusinessDate(tx, session.propertyId);
+          if (nextDeparture < businessDate) throw new ReservationRequestError(`Check-out cannot be before the current business date (${businessDate}); those nights are already closed.`, 409);
+        }
+      }
+      // Room rates of a cancelled or no-show stay are gone; editing one would add its nights back.
+      if (changes.nightlyRates?.length && current.status !== "reserved" && current.status !== "checked_in" && current.status !== "checked_out") {
+        throw new ReservationRequestError("Room rates can only change for a reserved, in-house or checked-out stay.", 409);
+      }
 
       const postedRentCents = async () => {
         const [row] = await tx<Array<{ cents: number }>>`

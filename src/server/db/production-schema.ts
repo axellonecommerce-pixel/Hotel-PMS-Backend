@@ -703,7 +703,7 @@ export const timeEntries = pgTable("time_entries", {
   lunchTaken: boolean("lunch_taken").notNull().default(false),
   breakMinutes: integer("break_minutes").notNull().default(0),
   correctionNote: text("correction_note"),
-}, (table) => [uniqueIndex("time_entries_employee_date").on(table.employeeId, table.workDate)]);
+}, (table) => [index("time_entries_employee_date").on(table.employeeId, table.workDate)]);
 
 export const payPeriods = pgTable("pay_periods", {
   id: id(),
@@ -801,6 +801,13 @@ export const expenses = pgTable("expenses", {
   createdAt: createdAt(),
   updatedAt: updatedAt(),
 });
+
+/** Booking emails from the Gmail script, one row per email (migration 0041). */
+export const emailImportEntries = pgTable("email_import_entries", {
+  id: id(), propertyId: propertyId(), messageId: text("message_id").notNull(), status: text("status").notNull(),
+  confirmation: text("confirmation"), processedAt: timestamp("processed_at", { withTimezone: true }).notNull().defaultNow(),
+  entry: jsonb("entry").notNull(), createdAt: createdAt(), updatedAt: updatedAt(),
+}, (table) => [uniqueIndex("email_import_entries_property_id_message_id_key").on(table.propertyId, table.messageId), index("email_import_entries_property_time").on(table.propertyId, table.processedAt), index("email_import_entries_confirmation").on(table.propertyId, table.confirmation)]);
 
 export const bankStatementImports = pgTable("bank_statement_imports", {
   id: id(), propertyId: propertyId(), bankAccountId: uuid("bank_account_id").notNull(),

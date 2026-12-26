@@ -1,6 +1,7 @@
 import type { TransactionSql } from "postgres";
 
 import { CASH_ACCOUNTS } from "@/server/finance/cash-sources";
+import { isDrawerCashPayment } from "@/server/finance/cash-methods";
 
 type Tx = TransactionSql<Record<string, never>>;
 
@@ -16,7 +17,7 @@ export const RECEIPTS_ACCOUNT = "Card & Check Receipts";
 /** Ledger account that receives a payment made by `method`. */
 export function receiptAccount(method: string) {
   // Cash taken at the desk is in the drawer until the shift drops it.
-  return method.trim().toLowerCase() === "cash" ? CASH_ACCOUNTS.drawer : RECEIPTS_ACCOUNT;
+  return isDrawerCashPayment(method) ? CASH_ACCOUNTS.drawer : RECEIPTS_ACCOUNT;
 }
 
 /** Who owed the money a payment settles. */

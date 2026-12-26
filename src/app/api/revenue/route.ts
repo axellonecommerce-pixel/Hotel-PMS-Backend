@@ -4,6 +4,7 @@ import { summarizeRevenueLedger } from "@/server/finance/revenue-summary";
 import { propertyAccessResponse, requirePropertySession } from "@/server/auth/property-session";
 import { hasProductionDatabase, productionSql } from "@/server/db/production";
 import { withRequestContext } from "@/server/db/request-context";
+import { DRAWER_CASH_METHODS } from "@/server/finance/cash-methods";
 import { soldRoomRevenueSql } from "@/server/reports/rooms-sold";
 
 const querySchema = z.object({
@@ -73,7 +74,7 @@ async function routeGET(request: Request) {
           coalesce(sum(x.cents) filter (where x.kind='other'),0)::int as "otherPaymentCents"
         from (
           select p.effective_date::text as date,p.amount_cents as cents,
-            case when upper(p.method) like 'CASH%' then 'cash'
+            case when lower(trim(p.method)) in ${sql(DRAWER_CASH_METHODS)} then 'cash'
               when upper(p.method) like '%DIRECT%' or p.company_id is not null then 'direct'
               when upper(p.method) ~ '(CREDIT|DEBIT|CARD|VISA|MASTER|AMEX|DISCOVER)' then 'credit'
               else 'other' end as kind
@@ -82,7 +83,7 @@ async function routeGET(request: Request) {
             and p.effective_date between ${parsed.data.start}::date and ${parsed.data.end}::date
           union all
           select rf.effective_date::text,-rf.amount_cents,
-            case when upper(p.method) like 'CASH%' then 'cash'
+            case when lower(trim(p.method)) in ${sql(DRAWER_CASH_METHODS)} then 'cash'
               when upper(p.method) like '%DIRECT%' or p.company_id is not null then 'direct'
               when upper(p.method) ~ '(CREDIT|DEBIT|CARD|VISA|MASTER|AMEX|DISCOVER)' then 'credit'
               else 'other' end

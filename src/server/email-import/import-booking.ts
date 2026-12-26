@@ -51,21 +51,44 @@ export type ImportEntry = {
   booking?: EmailBooking;
 };
 
-const LOG_KEY = "email_booking_imports";
+/**
+ * Every booking email, one row per email in email_import_entries, kept for
+ * life. Each email writes only its own row (the log is never rewritten whole).
+ */
 type Db = Sql | TransactionSql;
+type EntryRow = { entry: ImportEntry };
 
-export async function readImportLog(db: Db, propertyId: string, lock = false): Promise<ImportEntry[]> {
-  const rows = lock
-    ? await db<Array<{ value: { entries?: ImportEntry[] } }>>`select value from property_settings where property_id=${propertyId}::uuid and key=${LOG_KEY} for update`
-    : await db<Array<{ value: { entries?: ImportEntry[] } }>>`select value from property_settings where property_id=${propertyId}::uuid and key=${LOG_KEY}`;
-  return Array.isArray(rows[0]?.value?.entries) ? rows[0].value.entries : [];
+/** Every logged email, newest first. */
+export async function readImportLog(db: Db, propertyId: string): Promise<ImportEntry[]> {
+  const rows = await db<EntryRow[]>`select entry from email_import_entries where property_id=${propertyId}::uuid order by processed_at desc, id desc`;
+  return rows.map((row) => row.entry);
 }
 
-export async function writeImportLog(db: Db, propertyId: string, entries: ImportEntry[]) {
-  // Every booking email ever received stays in the log (no limit).
-  const value = { entries };
-  await db`insert into property_settings (property_id,key,value) values (${propertyId}::uuid,${LOG_KEY},${db.json(value as never)})
-    on conflict (property_id,key) do update set value=excluded.value,updated_at=now()`;
+/** One email's entry, or undefined when it was never logged. */
+export async function readImportEntry(db: Db, propertyId: string, messageId: string): Promise<ImportEntry | undefined> {
+  const [row] = await db<EntryRow[]>`select entry from email_import_entries where property_id=${propertyId}::uuid and message_id=${messageId}`;
+  return row?.entry;
+}
+
+/** Other emails about the same booking (same confirmation number), newest first. */
+async function entriesForConfirmation(db: Db, propertyId: string, confirmation: string, exceptMessageId: string) {
+  const rows = await db<EntryRow[]>`select entry from email_import_entries
+    where property_id=${propertyId}::uuid and confirmation=${confirmation} and message_id<>${exceptMessageId}
+    order by processed_at desc, id desc`;
+  return rows.map((row) => row.entry);
+}
+
+/** Saves one email's entry: a new email, or a change to one already logged. */
+export async function saveImportEntry(db: Db, propertyId: string, entry: ImportEntry) {
+  await db`insert into email_import_entries (property_id,message_id,status,confirmation,processed_at,entry)
+    values (${propertyId}::uuid,${entry.messageId},${entry.status},${entry.confirmation ?? null},${entry.processedAt}::timestamptz,${db.json(entry as never)})
+    on conflict (property_id,message_id) do update set status=excluded.status,confirmation=excluded.confirmation,
+      processed_at=excluded.processed_at,entry=excluded.entry,updated_at=now()`;
+}
+
+/** One change to a motel's import log at a time (an import, a staff review). */
+export async function lockImportLog(tx: TransactionSql, propertyId: string) {
+  await tx`select pg_advisory_xact_lock(hashtext(${`email-import:${propertyId}`}))`;
 }
 
 type Motel = { propertyId: string; settings: EmailImportSettings };
@@ -198,9 +221,10 @@ export type ReviewCorrections = { roomTotalCents?: number; paymentStatus?: Email
 
 export async function addReviewedBooking(sql: Sql, propertyId: string, messageId: string, corrections: ReviewCorrections = {}): Promise<{ entries: ImportEntry[]; error?: string; reservationId?: string }> {
   return sql.begin(async (tx) => {
-    const log = await readImportLog(tx, propertyId, true);
-    const entry = log.find((item) => item.messageId === messageId && item.status === "review");
-    if (!entry?.booking) return { entries: log, error: "This email has no booking details to add. Enter it with New Arrival." };
+    await lockImportLog(tx, propertyId);
+    const found = await readImportEntry(tx, propertyId, messageId);
+    const entry = found?.status === "review" ? found : undefined;
+    if (!entry?.booking) return { entries: await readImportLog(tx, propertyId), error: "This email has no booking details to add. Enter it with New Arrival." };
     const booking: EmailBooking = { ...entry.booking };
     if (corrections.paymentStatus) booking.paymentStatus = corrections.paymentStatus;
     // A room price the email did not give: spread over the nights like the email readers do.
@@ -213,10 +237,9 @@ export async function addReviewedBooking(sql: Sql, propertyId: string, messageId
     const [row] = await tx<Array<{ value: { emailImport?: unknown } }>>`
       select case when jsonb_typeof(value)='object' then value else (value#>>'{}')::jsonb end as value from property_settings where property_id=${propertyId}::uuid and key='application_settings'`;
     const placed = await placeBooking(tx, { propertyId, settings: emailImportSettings(row?.value?.emailImport) }, booking, entry.receivedAt);
-    if ("reason" in placed) return { entries: log, error: placed.reason };
-    const next = log.map((item) => item.messageId === messageId ? { ...item, status: "imported" as const, reason: undefined, booking: undefined, reservationId: placed.reservationId, confirmationNumber: placed.confirmationNumber } : item);
-    await writeImportLog(tx, propertyId, next);
-    return { entries: next, reservationId: placed.reservationId };
+    if ("reason" in placed) return { entries: await readImportLog(tx, propertyId), error: placed.reason };
+    await saveImportEntry(tx, propertyId, { ...entry, status: "imported", reason: undefined, booking: undefined, reservationId: placed.reservationId, confirmationNumber: placed.confirmationNumber });
+    return { entries: await readImportLog(tx, propertyId), reservationId: placed.reservationId };
   }) as Promise<{ entries: ImportEntry[]; error?: string; reservationId?: string }>;
 }
 
@@ -225,10 +248,9 @@ export type ImportResult = { status: "imported" | "duplicate" | "review" | "igno
 export async function importBookingEmail(sql: Sql, motel: Motel, email: { messageId: string; subject: string; text: string; receivedAt?: string }): Promise<ImportResult> {
   const booking = parseBookingEmail(email);
   return sql.begin(async (tx) => {
-    // One import at a time per motel: the log row is the lock.
-    await tx`insert into property_settings (property_id,key,value) values (${motel.propertyId}::uuid,${LOG_KEY},${tx.json({ entries: [] } as never)}) on conflict (property_id,key) do nothing`;
-    const stored = await readImportLog(tx, motel.propertyId, true);
-    const earlier = stored.find((entry) => entry.messageId === email.messageId);
+    // One import at a time per motel.
+    await lockImportLog(tx, motel.propertyId);
+    const earlier = await readImportEntry(tx, motel.propertyId, email.messageId);
     // An email whose format was not known yet, or whose guest name or price
     // could not be read, is read again (the Gmail script resends Needs review
     // emails): a newer reader may now place it. Any other email is only ever
@@ -236,29 +258,30 @@ export async function importBookingEmail(sql: Sql, motel: Motel, email: { messag
     const partlyRead = Boolean(earlier?.booking && (!earlier.booking.firstName || !earlier.booking.nightlyRatesCents?.length));
     const unreadBefore = earlier?.status === "review" && ((!earlier.provider && !earlier.booking) || partlyRead);
     if (earlier && !(unreadBefore && booking)) return { status: earlier.status === "review" ? "review" as const : "duplicate" as const, message: earlier.status === "review" ? earlier.reason ?? "Needs review." : "Already imported." };
-    const log = unreadBefore ? stored.filter((entry) => entry !== earlier) : stored;
     const base = { messageId: email.messageId, receivedAt: email.receivedAt, processedAt: new Date().toISOString() };
     const review = async (reason: string, found?: EmailBooking, reservationId?: string): Promise<ImportResult> => {
-      await writeImportLog(tx, motel.propertyId, [{ ...base, ...(found ? { ...summary(found), booking: found.kind === "new" ? found : undefined } : { guest: email.subject.slice(0, 120) }), status: "review", reason, reservationId }, ...log]);
+      await saveImportEntry(tx, motel.propertyId, { ...base, ...(found ? { ...summary(found), booking: found.kind === "new" ? found : undefined } : { guest: email.subject.slice(0, 120) }), status: "review", reason, reservationId });
       await notify(tx, motel.propertyId, "Booking email needs review", `${found ? `${found.channel} · ${found.firstName} ${found.lastName} · ${found.checkIn ?? "?"} → ${found.checkout ?? "?"}: ` : ""}${reason}`, reservationId);
       return { status: "review", message: reason, reservationId };
     };
     if (!booking) return review("This email's format is not known yet. Enter the booking by hand, and send a copy of the email to InnSeva support so it can be read next time.");
 
-    const original = log.find((entry) => entry.confirmation === booking.confirmation && entry.reservationId);
+    // Other emails about this booking (this email's own earlier entry is replaced).
+    const sameBooking = booking.confirmation ? await entriesForConfirmation(tx, motel.propertyId, booking.confirmation, email.messageId) : [];
+    const original = sameBooking.find((entry) => entry.reservationId);
     if (booking.kind !== "new") {
       const what = booking.kind === "cancelled" ? "cancelled" : "changed";
       return review(original
         ? `${booking.channel} ${what} booking ${booking.channelConfirmation ?? booking.confirmation}. Open reservation ${original.confirmationNumber ?? ""} and ${booking.kind === "cancelled" ? "cancel it" : "update the stay"}.`.replace("  ", " ")
         : `${booking.channel} ${what} booking ${booking.channelConfirmation ?? booking.confirmation}, which was not imported here. Find it in Reservations and ${booking.kind === "cancelled" ? "cancel it" : "update it"}.`, booking, original?.reservationId);
     }
-    if (original || log.some((entry) => entry.confirmation === booking.confirmation && entry.status !== "review")) {
-      await writeImportLog(tx, motel.propertyId, [{ ...base, ...summary(booking), status: "resolved", reason: "Another copy of an imported booking email." }, ...log]);
+    if (original || sameBooking.some((entry) => entry.status !== "review")) {
+      await saveImportEntry(tx, motel.propertyId, { ...base, ...summary(booking), status: "resolved", reason: "Another copy of an imported booking email." });
       return { status: "duplicate", message: "This booking was already imported." };
     }
     const placed = await placeBooking(tx, motel, booking, email.receivedAt);
     if ("reason" in placed) return review(placed.reason, booking);
-    await writeImportLog(tx, motel.propertyId, [{ ...base, ...summary(booking), status: "imported", reservationId: placed.reservationId, confirmationNumber: placed.confirmationNumber }, ...log]);
+    await saveImportEntry(tx, motel.propertyId, { ...base, ...summary(booking), status: "imported", reservationId: placed.reservationId, confirmationNumber: placed.confirmationNumber });
     return { status: "imported", message: `Imported as ${placed.confirmationNumber}.`, reservationId: placed.reservationId };
   }) as Promise<ImportResult>;
 }

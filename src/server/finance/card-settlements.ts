@@ -3,6 +3,7 @@ import type { Sql, TransactionSql } from "postgres";
 import { bankAccountFor, bankLedgerAccount, type BankAccount } from "@/server/finance/cash-sources";
 import { postProductionLedger, propertyBusinessDate } from "@/server/finance/production-finance";
 import { RECEIPTS_ACCOUNT } from "@/server/finance/payment-ledger";
+import { DRAWER_CASH_METHODS, isDrawerCashPayment } from "@/server/finance/cash-methods";
 
 type Tx = TransactionSql<Record<string, never>>;
 type Db = Sql | Tx;
@@ -16,7 +17,7 @@ export const FEES_ACCOUNT = "Card Processing Fees";
 const SKIPPED_METHODS = ["BAD DEBT", "OTA COMMISSION", "DIRECT BILL"];
 
 /** Card payments (deposited by the processor); checks are deposited by hand. */
-export const isCardMethod = (method: string) => /card|credit|debit|visa|master|amex|american express|discover/i.test(method) && !/^cash$/i.test(method.trim());
+export const isCardMethod = (method: string) => /card|credit|debit|visa|master|amex|american express|discover/i.test(method) && !isDrawerCashPayment(method);
 
 /** viaTerminal: taken on the connected card terminal; its processor's payouts deposit it with exact fees. */
 export type DepositItem = { kind: "payment" | "refund"; id: string; date: string; method: string; amountCents: number; payer: string; card: boolean; viaTerminal: boolean; cardTerminalId: string | null; cardTerminalName: string | null };
@@ -30,14 +31,14 @@ export async function pendingDepositItems(db: Db, propertyId: string): Promise<D
     from payments p left join card_terminals ct on ct.id=p.card_terminal_id
     left join reservations r on r.id=p.reservation_id left join guests g on g.id=r.main_guest_id
     left join house_accounts ha on ha.id=p.house_account_id left join companies c on c.id=p.company_id
-    where p.property_id=${propertyId}::uuid and p.settlement_id is null and lower(trim(p.method))<>'cash'
+    where p.property_id=${propertyId}::uuid and p.settlement_id is null and lower(trim(p.method)) not in ${db(DRAWER_CASH_METHODS)}
       and upper(p.method) not in ${db(SKIPPED_METHODS)} and p.amount_cents>0
     union all
     select 'refund', rf.id, rf.effective_date::text, p.method, -rf.amount_cents,
       coalesce(g.first_name||' '||g.last_name, 'Refund'), p.terminal_payment_id is not null, p.card_terminal_id, ct.name
     from refunds rf join payments p on p.id=rf.payment_id left join card_terminals ct on ct.id=p.card_terminal_id
     left join reservations r on r.id=p.reservation_id left join guests g on g.id=r.main_guest_id
-    where rf.property_id=${propertyId}::uuid and rf.settlement_id is null and lower(trim(p.method))<>'cash'
+    where rf.property_id=${propertyId}::uuid and rf.settlement_id is null and lower(trim(p.method)) not in ${db(DRAWER_CASH_METHODS)}
       and upper(p.method) not in ${db(SKIPPED_METHODS)} and rf.amount_cents>0
     order by date, kind
   `;
@@ -64,7 +65,7 @@ export async function settleDeposit(tx: Tx, input: {
   const payments = paymentIds.length ? await tx<Array<{ id: string; amountCents: number }>>`
     select id, amount_cents as "amountCents" from payments
     where property_id=${input.propertyId}::uuid and id in ${tx(paymentIds)} and settlement_id is null
-      and lower(trim(method))<>'cash' and upper(method) not in ${tx(SKIPPED_METHODS)} for update
+      and lower(trim(method)) not in ${tx(DRAWER_CASH_METHODS)} and upper(method) not in ${tx(SKIPPED_METHODS)} for update
   ` : [];
   const refunds = refundIds.length ? await tx<Array<{ id: string; amountCents: number }>>`
     select rf.id, rf.amount_cents as "amountCents" from refunds rf join payments p on p.id=rf.payment_id

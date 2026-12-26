@@ -26,6 +26,8 @@ async function routePOST(request: Request) {
     select p.id as "propertyId",p.timezone,b.business_date::text as "businessDate",ps.value as schedule
     from properties p join business_days b on b.property_id=p.id and b.status='open'
     left join property_settings ps on ps.property_id=p.id and ps.key='night_audit_schedule'
+    -- A deleted motel is never audited again.
+    where p.status <> 'deleted'
   `;
   const results = [];
   for (const property of properties) {

@@ -102,4 +102,12 @@ describe("housekeepers and access the owner customizes", () => {
     expect(hasPermission("owner", "backups.manage", access)).toBe(true);
     expect(access.settings).toBe("all");
   });
+
+  test("backups stay with the owner even when another login is given them", () => {
+    const perUser = effectiveAccess("manager", { permissions: ["backups.manage", "payments.manage"] });
+    expect(hasPermission("manager", "backups.manage", perUser)).toBe(false);
+    expect(hasPermission("manager", "payments.manage", perUser)).toBe(true);
+    const perRole = effectiveAccess("front_desk", null, { permissions: ["backups.manage"] });
+    expect(hasPermission("front_desk", "backups.manage", perRole)).toBe(false);
+  });
 });

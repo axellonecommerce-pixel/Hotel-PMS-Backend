@@ -2,7 +2,7 @@ import { z } from "zod";
 
 import { propertyAccessResponse, requirePropertySession } from "@/server/auth/property-session";
 import { hasProductionDatabase, productionSql } from "@/server/db/production";
-import { addReviewedBooking, announceImport, readImportLog, writeImportLog } from "@/server/email-import/import-booking";
+import { addReviewedBooking, announceImport, lockImportLog, readImportEntry, readImportLog, saveImportEntry } from "@/server/email-import/import-booking";
 import { withRequestContext } from "@/server/db/request-context";
 
 /** Settings › Online Bookings: imported booking emails and those that need review. */
@@ -25,10 +25,10 @@ async function routePATCH(request: Request) {
     const parsed = resolveSchema.safeParse(await request.json().catch(() => null));
     if (!parsed.success || !hasProductionDatabase()) return Response.json({ error: "Choose an email to mark as done." }, { status: 400 });
     const entries = await productionSql().begin(async (tx) => {
-      const log = await readImportLog(tx, session.propertyId, true);
-      const next = log.map((entry) => entry.messageId === parsed.data.messageId && entry.status === "review" ? { ...entry, status: "resolved" as const } : entry);
-      await writeImportLog(tx, session.propertyId, next);
-      return next;
+      await lockImportLog(tx, session.propertyId);
+      const entry = await readImportEntry(tx, session.propertyId, parsed.data.messageId);
+      if (entry?.status === "review") await saveImportEntry(tx, session.propertyId, { ...entry, status: "resolved" });
+      return readImportLog(tx, session.propertyId);
     });
     return Response.json({ entries });
   } catch (error) {

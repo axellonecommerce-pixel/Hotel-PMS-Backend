@@ -4,6 +4,7 @@ import { propertyAccessResponse, requirePropertySession } from "@/server/auth/pr
 import { hasProductionDatabase, productionSql } from "@/server/db/production";
 import { accountLabel, accountType, accountTypeOrder } from "@/server/finance/chart-of-accounts";
 import { withRequestContext } from "@/server/db/request-context";
+import { DRAWER_CASH_METHODS } from "@/server/finance/cash-methods";
 
 // Daily-use reports modelled on HotelKey's NextGen catalogue (Arrivals,
 // Departures List, In House Guest Balances, Do Not Rent, Payment Activity,
@@ -280,8 +281,8 @@ async function routeGET(request: Request) {
           to_char(cs.opened_at at time zone p.timezone, 'MM/DD HH12:MI AM') as started,
           coalesce(to_char(cs.closed_at at time zone p.timezone, 'MM/DD HH12:MI AM'), 'Open') as ended,
           cs.opening_cents as "openingCents",
-          coalesce((select sum(pay.amount_cents) from payments pay where pay.property_id=cs.property_id and lower(pay.method) like '%cash%' and pay.created_at >= cs.opened_at and pay.created_at < coalesce(cs.closed_at, now())),0)::int as "paymentCents",
-          coalesce((select sum(r.amount_cents) from refunds r join payments pay on pay.id=r.payment_id where r.property_id=cs.property_id and lower(pay.method) like '%cash%' and r.created_at >= cs.opened_at and r.created_at < coalesce(cs.closed_at, now())),0)::int as "refundCents",
+          coalesce((select sum(pay.amount_cents) from payments pay where pay.property_id=cs.property_id and lower(trim(pay.method)) in ${sql(DRAWER_CASH_METHODS)} and pay.created_at >= cs.opened_at and pay.created_at < coalesce(cs.closed_at, now())),0)::int as "paymentCents",
+          coalesce((select sum(r.amount_cents) from refunds r join payments pay on pay.id=r.payment_id where r.property_id=cs.property_id and lower(trim(pay.method)) in ${sql(DRAWER_CASH_METHODS)} and r.created_at >= cs.opened_at and r.created_at < coalesce(cs.closed_at, now())),0)::int as "refundCents",
           coalesce((select sum(le.debit_cents-le.credit_cents) from ledger_entries le where le.property_id=cs.property_id and le.account='Cash' and le.resource_type in ('deposit-collect','deposit-release') and le.created_at >= cs.opened_at and le.created_at < coalesce(cs.closed_at, now())),0)::int as "depositCents",
           coalesce((select sum(po.amount_cents) from paid_outs po where po.property_id=cs.property_id and po.created_at >= cs.opened_at and po.created_at < coalesce(cs.closed_at, now())),0)::int as "paidOutCents",
           coalesce(cs.expected_cents,0)::int as "expectedCents", coalesce(cs.counted_cents,0)::int as "countedCents",

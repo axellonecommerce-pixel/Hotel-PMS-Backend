@@ -65,7 +65,9 @@ async function routeGET(request: Request) {
           (select max(updated_at)::text from property_settings where property_id=${id}::uuid),
           (select concat(max(updated_at), ':', count(*)) from loyalty_programs where property_id=${id}::uuid),
           (select concat(max(updated_at), ':', count(*)) from loyalty_campaigns where property_id=${id}::uuid),
-          (select concat(max(assigned_at), ':', count(*)) from loyalty_campaign_members where property_id=${id}::uuid))) as settings,
+          (select concat(max(assigned_at), ':', count(*)) from loyalty_campaign_members where property_id=${id}::uuid),
+          -- Booking emails (Needs review on Arrivals, room names in Online Bookings).
+          (select concat(max(updated_at), ':', count(*)) from email_import_entries where property_id=${id}::uuid))) as settings,
         md5(coalesce((select concat(max(updated_at), ':', count(*)) from maintenance_orders where property_id=${id}::uuid), '')) as maintenance,
         md5(coalesce((select concat(max(updated_at), ':', count(*)) from property_tasks where property_id=${id}::uuid), '')) as tasks,
         md5(concat_ws('|',

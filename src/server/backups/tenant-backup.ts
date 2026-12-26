@@ -10,7 +10,7 @@ const tableOrder = [
   "house_accounts","house_account_charges","payments","payment_allocations","refunds","folio_transfers",
   "security_deposits","deposit_transactions","invoices","invoice_lines","invoice_payment_allocations","company_credits","business_days","cash_shifts",
   "cash_drops","cash_shift_transactions","paid_outs","housekeeping_records","maintenance_orders","time_entries","pay_periods","payroll_entries","vendors","expenses","bank_statement_imports","bank_statement_transactions","expense_category_rules",
-  "recurring_expenses","night_audit_runs","report_definitions","guest_import_jobs","backup_jobs","retention_tombstones","notifications","attachments",
+  "recurring_expenses","night_audit_runs","report_definitions","guest_import_jobs","backup_jobs","retention_tombstones","notifications","attachments","email_import_entries",
   "change_events","ledger_entries","cash_movements",
 ] as const;
 

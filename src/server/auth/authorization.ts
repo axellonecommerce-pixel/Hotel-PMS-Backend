@@ -145,9 +145,11 @@ export type EffectiveAccess = {
 /** Resolve one access layer over another: the chosen permissions, reports and Settings sections. */
 function apply(base: { permissions: ReadonlySet<Permission>; reports: AccessScope; settings: AccessScope }, override?: AccessOverride | null) {
   if (!override) return base;
-  // Logins and access stay the owner's alone, whatever is stored.
+  // Logins and access, and restoring a backup (it replaces every record),
+  // stay the owner's alone, whatever is stored.
   const chosen = new Set<Permission>(override.permissions ? ["property.read", ...override.permissions as Permission[]] : base.permissions);
   chosen.delete("users.manage");
+  chosen.delete("backups.manage");
   return { permissions: chosen, reports: override.reports ?? base.reports, settings: override.settings ?? base.settings };
 }
 
