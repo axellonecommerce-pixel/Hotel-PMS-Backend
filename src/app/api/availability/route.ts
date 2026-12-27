@@ -77,7 +77,7 @@ async function routeGET(request: Request) {
     // ending the next morning, and existing day-use stays likewise.
     const dayUse = parsed.data.checkout === parsed.data.checkIn;
     const occupiedUntil = dayUse ? addDays(parsed.data.checkIn, 1) : parsed.data.checkout;
-    const availableRooms = await productionSql()<Array<{ number: string; roomTypeName: string }>>`
+    const availableRoomsQuery = productionSql()<Array<{ number: string; roomTypeName: string }>>`
       select r.number,rt.name as "roomTypeName"
       from rooms r
       join room_types rt on rt.id=r.room_type_id
@@ -100,34 +100,44 @@ async function routeGET(request: Request) {
       order by r.number
     `;
     // Unassigned bookings hold room-type inventory without a specific room.
-    const unassigned = await productionSql()<Array<{ roomTypeName: string; count: number }>>`
-      select rt.name as "roomTypeName",count(*)::int as count
+    const unassignedQuery = productionSql()<Array<{ settingsId: string | null; roomTypeName: string; count: number }>>`
+      select rt.settings_id as "settingsId",rt.name as "roomTypeName",count(*)::int as count
       from reservation_rooms rr
       join reservations rs on rs.id=rr.reservation_id
       join room_types rt on rt.id=rr.room_type_id
       where rr.property_id=${session.propertyId}::uuid and rr.room_id is null
         and rr.status in ('reserved','checked_in') and rs.status in ('reserved','checked_in')
         and rs.arrival_date < ${occupiedUntil}::date and ${productionSql().unsafe(occupiedUntilSql("rs"))} > ${parsed.data.checkIn}::date
-      group by rt.name
+      group by rt.settings_id,rt.name
     `;
+    // Rate calendar: dated rates, closed dates and minimum stays for these nights.
+    const calendarRowsQuery = productionSql()<Array<{ roomTypeId: string; stayDate: string; rateCents: number | null; minStay: number | null; closed: boolean }>>`
+      select room_type_id as "roomTypeId", stay_date::text as "stayDate", rate_cents as "rateCents", min_stay as "minStay", closed
+      from rate_calendar where property_id=${session.propertyId}::uuid and stay_date >= ${parsed.data.checkIn}::date and stay_date < ${occupiedUntil}::date
+    `;
+    // Rooms-to-sell caps from the Rate Calendar limit each night's count.
+    const inventoryQuery = roomInventory(productionSql(), session.propertyId, parsed.data.checkIn, addDays(occupiedUntil, -1));
+    // These reads do not depend on each other: run them together.
+    const [availableRooms, unassigned, calendarRows, inventory] = await Promise.all([availableRoomsQuery, unassignedQuery, calendarRowsQuery, inventoryQuery]);
     // Smoking/non-smoking variants share a database type name, so assign
     // rooms to a variant by the room's configured Settings type, and count
     // each unassigned booking against only one variant.
     const configuredTypeByRoom = new Map((settings.rooms ?? []).map((room) => [room.number, room.roomTypeId]));
-    const unassignedLeft = new Map(unassigned.map((item) => [item.roomTypeName, item.count]));
+    // Keyed by the Settings type the booking's room type stands for; older
+    // rows not linked yet fall back to the type name.
+    const linkedTypeIds = new Set(roomTypes.map((roomType) => roomType.id));
+    const unassignedLeft = new Map<string, number>();
+    for (const item of unassigned) {
+      const key = item.settingsId && linkedTypeIds.has(item.settingsId) ? item.settingsId : item.roomTypeName;
+      unassignedLeft.set(key, (unassignedLeft.get(key) ?? 0) + item.count);
+    }
     const nights = Math.round((new Date(`${parsed.data.checkout}T12:00:00Z`).getTime() - new Date(`${parsed.data.checkIn}T12:00:00Z`).getTime()) / 86_400_000);
     const taxPercentage = Math.max(0, settings.tax?.percentage ?? 0);
     // Rate calendar: a dated rate replaces the rate plan's price for that
     // night (except on exemption codes, which stay $0), and closed dates or a
     // minimum stay restrict the room type.
     const pricedNights = Math.max(1, nights);
-    const calendarRows = await productionSql()<Array<{ roomTypeId: string; stayDate: string; rateCents: number | null; minStay: number | null; closed: boolean }>>`
-      select room_type_id as "roomTypeId", stay_date::text as "stayDate", rate_cents as "rateCents", min_stay as "minStay", closed
-      from rate_calendar where property_id=${session.propertyId}::uuid and stay_date >= ${parsed.data.checkIn}::date and stay_date < ${occupiedUntil}::date
-    `;
     const exemptionRate = /rate (exception|exemption)/i.test(selectedRateCode?.name ?? "");
-    // Rooms-to-sell caps from the Rate Calendar limit each night's count.
-    const inventory = await roomInventory(productionSql(), session.propertyId, parsed.data.checkIn, addDays(occupiedUntil, -1));
     return Response.json({
       checkIn: parsed.data.checkIn,
       checkout: parsed.data.checkout,
@@ -147,8 +157,11 @@ async function routeGET(request: Request) {
         const availableRoomNumbers = availableRooms
           .filter((room) => configuredTypeByRoom.has(room.number) ? configuredTypeByRoom.get(room.number) === roomType.id : room.roomTypeName === roomType.name)
           .map((room) => room.number);
-        const unassignedHere = Math.min(availableRoomNumbers.length, unassignedLeft.get(roomType.name) ?? 0);
-        unassignedLeft.set(roomType.name, (unassignedLeft.get(roomType.name) ?? 0) - unassignedHere);
+        const ownHere = Math.min(availableRoomNumbers.length, unassignedLeft.get(roomType.id) ?? 0);
+        unassignedLeft.set(roomType.id, (unassignedLeft.get(roomType.id) ?? 0) - ownHere);
+        const byName = Math.min(availableRoomNumbers.length - ownHere, unassignedLeft.get(roomType.name) ?? 0);
+        unassignedLeft.set(roomType.name, (unassignedLeft.get(roomType.name) ?? 0) - byName);
+        const unassignedHere = ownHere + byName;
         const sellable = Math.min(...[...(inventory.get(roomType.id)?.values() ?? [])].map((day) => day.available), Number.POSITIVE_INFINITY);
         return {
           roomTypeId: roomType.id,

@@ -4,8 +4,8 @@ import { propertyAccessResponse, requirePropertySession } from "@/server/auth/pr
 import { productionSql } from "@/server/db/production";
 import { withRequestContext } from "@/server/db/request-context";
 
-// roomTypeId may be a Settings id ("room-type-…"); the name resolves the
-// relational room type (smoking variants share one rate).
+// roomTypeId may be a Settings id ("room-type-…"): it resolves the database
+// type linked to it, else the first type with that name.
 const rateSchema = z.object({ companyId: z.string().uuid(), roomTypeId: z.string().min(1), roomTypeName: z.string().trim().optional(), rateCents: z.number().int().nonnegative() });
 const uuidPattern = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
@@ -21,8 +21,8 @@ async function routePUT(request: Request) {
       from companies c cross join room_types rt
       where c.id=${input.companyId}::uuid and c.property_id=${session.propertyId}::uuid
         and rt.property_id=${session.propertyId}::uuid
-        and (rt.id=${uuidPattern.test(input.roomTypeId) ? input.roomTypeId : null}::uuid or rt.name=${input.roomTypeName ?? null})
-      order by (rt.id=${uuidPattern.test(input.roomTypeId) ? input.roomTypeId : null}::uuid) desc nulls last
+        and (rt.id=${uuidPattern.test(input.roomTypeId) ? input.roomTypeId : null}::uuid or rt.settings_id=${input.roomTypeId} or rt.name=${input.roomTypeName ?? null})
+      order by (rt.id=${uuidPattern.test(input.roomTypeId) ? input.roomTypeId : null}::uuid) desc nulls last, (rt.settings_id=${input.roomTypeId}) desc nulls last
       limit 1
       on conflict (company_id,room_type_id) do update set rate_cents=excluded.rate_cents
       returning id,company_id as "companyId",room_type_id as "roomTypeId",rate_cents as "rateCents"

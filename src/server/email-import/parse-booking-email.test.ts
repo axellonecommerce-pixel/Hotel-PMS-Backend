@@ -140,6 +140,10 @@ describe("booking emails", () => {
     const cancelled = parseBookingEmail({ subject: stayflexi.subject.replace("New BOOKING.COM booking", "Cancelled BOOKING.COM booking"), text: stayflexi.text.replace("New BOOKING.COM booking confirmed", "BOOKING.COM booking cancelled") });
     expect(cancelled?.kind).toBe("cancelled");
     expect(cancelled?.channel).toBe("Booking.com");
+    // A cancellation subject that names no channel: the kind word is not the channel.
+    const unnamed = parseBookingEmail({ subject: stayflexi.subject.replace("New BOOKING.COM booking", "Cancelled booking"), text: stayflexi.text.replace(/New BOOKING\.COM booking confirmed/, "Booking cancelled").replace(/BOOKING\.COM/g, "") });
+    expect(unnamed?.kind).toBe("cancelled");
+    expect(unnamed?.channel).not.toBe("Cancelled");
   });
 
   // Laid out like Expedia Partner Central's own email (booknotif@expedia.com); made-up guest.

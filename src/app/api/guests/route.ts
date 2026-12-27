@@ -123,20 +123,20 @@ async function listGuests(propertyId: string, only: string[] | null = null) {
     order by created_at desc,last_name,first_name
   `;
   if (!guests.length) return [];
-  const identities = await sql<Array<{ guestId: string; idType: string; idNumber: string }>>`
+  const identitiesQuery = sql<Array<{ guestId: string; idType: string; idNumber: string }>>`
     select distinct on (guest_id) guest_id as "guestId",id_type as "idType",id_number as "idNumber"
     from guest_identities where property_id=${propertyId}::uuid and deleted_at is null ${onlyGuests("guest_id")} order by guest_id,captured_at desc
   `;
-  const vehicles = await sql<Array<{ guestId: string; plate: string; make: string | null; color: string | null; year: string | null }>>`
+  const vehiclesQuery = sql<Array<{ guestId: string; plate: string; make: string | null; color: string | null; year: string | null }>>`
     select distinct on (guest_id) guest_id as "guestId",plate,make,color,year from guest_vehicles where property_id=${propertyId}::uuid ${onlyGuests("guest_id")} order by guest_id,updated_at desc
   `;
-  const paymentSources = await sql<Array<{ guestId: string; id: string; label: string | null; last4: string | null; externalReference: string | null; method: string }>>`
+  const paymentSourcesQuery = sql<Array<{ guestId: string; id: string; label: string | null; last4: string | null; externalReference: string | null; method: string }>>`
     select guest_id as "guestId",id,label,last4,external_reference as "externalReference",method from guest_payment_sources where property_id=${propertyId}::uuid ${onlyGuests("guest_id")} order by created_at desc
   `;
-  const remarks = await sql<Array<{ guestId: string; id: string; text: string; createdAt: string }>>`
+  const remarksQuery = sql<Array<{ guestId: string; id: string; text: string; createdAt: string }>>`
     select guest_id as "guestId",id,remark as text,created_at::text as "createdAt" from guest_remarks where property_id=${propertyId}::uuid ${onlyGuests("guest_id")} order by created_at
   `;
-  const loyalty = await sql<Array<Record<string, unknown>>>`
+  const loyaltyQuery = sql<Array<Record<string, unknown>>>`
     select lm.guest_id as "guestId",lm.id as "membershipId",lm.member_number as "memberNumber",lm.status,
       lp.name as "programName",eo.nights_required as "nightsRequired",eo.reward_description as "rewardDescription",
       lmp.progress_nights as "progressNights",lmp.qualification_status as "qualificationStatus",
@@ -151,7 +151,7 @@ async function listGuests(propertyId: string, only: string[] | null = null) {
   `;
   // Stay totals are what the guest was billed: every posted charge plus its
   // taxes (room tax, occupancy tax, …). Rate is the average nightly room rate.
-  const stays = await sql<Array<{ guestId: string; id: string; room: string | null; checkInDate: string; checkoutDate: string; rateCents: number; taxCents: number; totalCents: number; paymentType: string | null; confirmationNumber: string; nights: number; rooms: string | null; roomType: string | null; source: string | null; company: string | null; roomRentCents: number; extrasCents: number }>>`
+  const staysQuery = sql<Array<{ guestId: string; id: string; room: string | null; checkInDate: string; checkoutDate: string; rateCents: number; taxCents: number; totalCents: number; paymentType: string | null; confirmationNumber: string; nights: number; rooms: string | null; roomType: string | null; source: string | null; company: string | null; roomRentCents: number; extrasCents: number }>>`
     select r.main_guest_id as "guestId",r.id,coalesce((select room.number from reservation_rooms rr left join rooms room on room.id=rr.room_id where rr.reservation_id=r.id order by rr.created_at limit 1),'Unassigned') as room,
       r.arrival_date::text as "checkInDate",r.departure_date::text as "checkoutDate",
       r.confirmation_number as "confirmationNumber",greatest(r.departure_date-r.arrival_date,1)::int as nights,
@@ -170,6 +170,9 @@ async function listGuests(propertyId: string, only: string[] | null = null) {
         where f.reservation_id=r.id and upper(p.method)<>'OTA COMMISSION') as "paymentType"
     from reservations r where r.property_id=${propertyId}::uuid and r.status='checked_out' ${onlyGuests("r.main_guest_id")} order by r.departure_date desc
   `;
+  // The six reads do not depend on each other: run them together instead of
+  // waiting for each in turn (most of Guests' load time was those waits).
+  const [identities, vehicles, paymentSources, remarks, loyalty, stays] = await Promise.all([identitiesQuery, vehiclesQuery, paymentSourcesQuery, remarksQuery, loyaltyQuery, staysQuery]);
   const identityByGuest = new Map(identities.map((identity) => [identity.guestId, identity]));
   const vehicleByGuest = new Map(vehicles.map((vehicle) => [vehicle.guestId, vehicle]));
   const sourcesByGuest = new Map<string, Array<typeof paymentSources[number]>>();

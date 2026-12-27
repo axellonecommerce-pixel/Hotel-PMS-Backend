@@ -183,8 +183,11 @@ function readStayflexi(text: string, subject: string): EmailBooking | null {
   const confirmation = /(SFBOOKING_\d+_\d+)/i.exec(all)?.[1];
   if (!confirmation) return null;
   // "New BOOKING.COM booking from Oct 24, 2026 15:00 PM to Oct 25, 2026 11:00 AM (Itinerary #SFBOOKING_…)"
-  const channelText = /(?:^|\n)\s*(?:New|Modified|Cancell?ed|Updated|Amended)?\s*([A-Z0-9][A-Z0-9 .&-]*?)\s+booking\b/i.exec(subject)?.[1]
-    ?? /(?:New|Modified|Cancell?ed)\s+([A-Z0-9][A-Z0-9 .&-]*?)\s+booking/i.exec(text)?.[1] ?? "";
+  // A subject with no channel ("Cancelled booking from …") must not make the
+  // kind word the channel name ("Cancelled cancelled booking …").
+  const kindWord = /^(?:new|modified|cancell?ed|updated|amended)\b\s*/i;
+  const channelText = (/(?:^|\n)\s*(?:New|Modified|Cancell?ed|Updated|Amended)?\s*([A-Z0-9][A-Z0-9 .&-]*?)\s+booking\b/i.exec(subject)?.[1] ?? "").replace(kindWord, "").trim()
+    || (/(?:New|Modified|Cancell?ed)\s+([A-Z0-9][A-Z0-9 .&-]*?)\s+booking/i.exec(text)?.[1] ?? "").replace(kindWord, "").trim();
   const range = /from\s+([A-Za-z]{3,9}\.? \d{1,2},? \d{4})[\s\S]*?\bto\s+([A-Za-z]{3,9}\.? \d{1,2},? \d{4})/i.exec(all);
   const checkIn = namedDate(range?.[1]);
   const checkout = namedDate(range?.[2]);

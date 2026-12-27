@@ -9,7 +9,8 @@ export const DIRECT_BILL_METHOD = "DIRECT BILL";
  * FR-COM-002: when a company stay checks out, its open folio balances move to
  * the company invoice. A "DIRECT BILL" transfer settles each folio so the
  * reservation shows a zero balance; the company owes the same amount on its
- * invoice. Guest payments already on the folio are credited on the invoice.
+ * invoice. Guest payments already on the folio are credited on the invoice,
+ * so the invoice total always equals the amount moved to the company.
  */
 export async function transferBalanceToCompany(tx: Tx, input: {
   propertyId: string;
@@ -29,7 +30,10 @@ export async function transferBalanceToCompany(tx: Tx, input: {
     where f.reservation_id=${input.reservationId}::uuid and f.property_id=${input.propertyId}::uuid
     for update of f
   `;
-  const guestPaidCents = folios.reduce((sum, folio) => sum + folio.guestPaidCents, 0);
+  // The invoice credits what the guest paid toward their own charges. A guest
+  // who overpaid one folio keeps that overpayment as a credit on the folio (to
+  // refund); it does not lower what the company owes for another folio.
+  const guestPaidCents = folios.reduce((sum, folio) => sum + folio.guestPaidCents - Math.min(folio.guestPaidCents, Math.max(0, -folio.balanceCents)), 0);
   const [credited] = await tx<Array<{ count: number }>>`
     select count(*)::int as count from invoice_lines where invoice_id=${input.invoiceId}::uuid and charge_id is null and amount_cents<0
   `;

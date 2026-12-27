@@ -75,6 +75,8 @@ export const roomTypes = pgTable("room_types", {
   id: id(),
   propertyId: propertyId(),
   name: text("name").notNull(),
+  /** The Settings room type ("room-type-…") this row stands for. */
+  settingsId: text("settings_id"),
   shortLabel: text("short_label").notNull(),
   maxOccupancy: integer("max_occupancy").notNull(),
   baseRateCents: integer("base_rate_cents").notNull(),
@@ -82,7 +84,7 @@ export const roomTypes = pgTable("room_types", {
   sortOrder: integer("sort_order").notNull().default(0),
   createdAt: createdAt(),
   updatedAt: updatedAt(),
-}, (table) => [uniqueIndex("room_types_property_name").on(table.propertyId, table.name)]);
+}, (table) => [uniqueIndex("room_types_property_settings_id").on(table.propertyId, table.settingsId)]);
 
 export const rooms = pgTable("rooms", {
   id: id(),

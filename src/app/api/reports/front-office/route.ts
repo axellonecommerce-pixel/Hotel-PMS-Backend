@@ -421,7 +421,10 @@ async function routeGET(request: Request) {
       // Occupancy and RevPAR use rentable rooms, like the Occupancy and
       // Revenue Performance reports, so the three always agree.
       const records = await sql<Array<{ id: string; roomType: string; rooms: number; rentableRooms: number; rentableNights: number; nights: number; revenueCents: number }>>`
-        select rt.id, rt.name as "roomType",
+        select rt.id,
+          -- Two types may share a name (smoking variants): add the short label.
+          case when exists (select 1 from room_types twin where twin.property_id=rt.property_id and twin.id<>rt.id and twin.name=rt.name)
+            then rt.name || ' (' || rt.short_label || ')' else rt.name end as "roomType",
           (select count(*) from rooms ro where ro.room_type_id=rt.id and ro.active)::int as rooms,
           (select count(*) from rooms ro where ro.room_type_id=rt.id and ro.active and ro.service_status='rentable')::int as "rentableRooms",
           -- Rentable rooms of this type each night (none before the motel started on InnSeva).
@@ -431,7 +434,7 @@ async function routeGET(request: Request) {
         left join reservation_rooms rr on rr.room_type_id=rt.id
         left join charges c on c.reservation_room_id=rr.id and c.type='Room Rent' and c.status='posted' and c.service_date between ${startDate}::date and ${endDate}::date
         where rt.property_id=${propertyId}::uuid
-        group by rt.id, rt.name order by rt.name
+        group by rt.id, rt.name, rt.short_label, rt.property_id order by rt.name, rt.short_label
       `;
       const rows = records.map((record) => ({
         ...record,

@@ -30,13 +30,14 @@ async function routeGET(request: Request) {
     const session = await requirePropertySession(request, "reservations.manage");
     const parsed = rangeSchema.safeParse(Object.fromEntries(new URL(request.url).searchParams));
     if (!parsed.success || parsed.data.startDate > parsed.data.endDate) return Response.json({ error: "Choose a valid date range." }, { status: 400 });
-    const days = await productionSql()<Array<{ roomTypeId: string; stayDate: string; rateCents: number | null; minStay: number | null; closed: boolean; sellLimit: number | null }>>`
+    const daysQuery = productionSql()<Array<{ roomTypeId: string; stayDate: string; rateCents: number | null; minStay: number | null; closed: boolean; sellLimit: number | null }>>`
       select room_type_id as "roomTypeId", stay_date::text as "stayDate", rate_cents as "rateCents", min_stay as "minStay", closed, sell_limit as "sellLimit"
       from rate_calendar
       where property_id=${session.propertyId}::uuid and stay_date between ${parsed.data.startDate}::date and ${parsed.data.endDate}::date
       order by stay_date, room_type_id
     `;
-    const inventory = await roomInventory(productionSql(), session.propertyId, parsed.data.startDate, parsed.data.endDate);
+    // Both reads together, not one after the other.
+    const [days, inventory] = await Promise.all([daysQuery, roomInventory(productionSql(), session.propertyId, parsed.data.startDate, parsed.data.endDate)]);
     return Response.json({
       days,
       inventory: [...inventory.entries()].flatMap(([roomTypeId, byDate]) => [...byDate.entries()].map(([stayDate, day]) => ({ roomTypeId, stayDate, ...day }))),

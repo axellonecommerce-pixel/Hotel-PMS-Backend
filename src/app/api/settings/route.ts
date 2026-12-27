@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { and, eq } from "drizzle-orm";
 import type { TransactionSql } from "postgres";
 import { z } from "zod";
@@ -10,6 +11,7 @@ import { hasProductionDatabase, productionSql } from "@/server/db/production";
 import { recordChange } from "@/server/realtime/change-events";
 import { initialApplicationSettings } from "@/server/provisioning/platform-motel";
 import { withRequestContext } from "@/server/db/request-context";
+import { saveSettingsRoomType } from "@/server/rates/settings-room-types";
 
 type ConfiguredRoomType = { id?: string; name?: string; shortLabel?: string; maxOccupancy?: number; baseRateCents?: number; active?: boolean; sortOrder?: number };
 type ConfiguredRoom = { number?: string; roomTypeId?: string; floor?: number; buildingId?: string; housekeepingStatus?: string; serviceStatus?: string; smokingAllowed?: boolean; mapColumn?: number; mapRow?: number; mapWidth?: number; mapHeight?: number };
@@ -104,13 +106,8 @@ async function synchronizeConfiguredInventory(tx: TransactionSql, propertyId: st
   }
   for (const [index, configured] of configuredTypes.entries()) {
     if (!configured.id || !configured.name?.trim()) continue;
-    const [roomType] = await tx<Array<{ id: string }>>`
-      insert into room_types (property_id,name,short_label,max_occupancy,base_rate_cents,active,sort_order)
-      values (${propertyId}::uuid,${configured.name.trim()},${configured.shortLabel?.trim() || configured.name.trim()},${Math.max(1, configured.maxOccupancy ?? 1)},${Math.max(0, configured.baseRateCents ?? 0)},${configured.active !== false},${configured.sortOrder ?? index})
-      on conflict (property_id,name) do update set short_label=excluded.short_label,max_occupancy=excluded.max_occupancy,base_rate_cents=excluded.base_rate_cents,active=excluded.active,sort_order=excluded.sort_order,updated_at=now()
-      returning id
-    `;
-    typeIds.set(configured.id, roomType.id);
+    // Matched by Settings id: two types may share a name (smoking variants).
+    typeIds.set(configured.id, await saveSettingsRoomType(tx, propertyId, { ...configured, id: configured.id, name: configured.name }, configured.sortOrder ?? index));
   }
   // One statement for every room: per-row round trips made a Settings save
   // take 10-20 seconds against a remote database.
@@ -281,6 +278,20 @@ function withoutPrivateKeys<T>(settings: T, session: PropertySession): T {
   return copy as T;
 }
 
+/**
+ * Settings carry the logo and signature pictures (about 300 KB at Sun Star).
+ * The browser keeps the last copy and asks "changed since?" with its ETag;
+ * an unchanged copy gets a tiny 304 instead of the whole body again.
+ */
+function conditionalJson(request: Request, propertyId: string, value: unknown) {
+  const body = JSON.stringify(value);
+  const etag = `W/"${createHash("sha256").update(propertyId).update(body).digest("base64url").slice(0, 32)}"`;
+  const headers = { ETag: etag, "Cache-Control": "private, no-cache", Vary: "X-Property-Id" };
+  const sent = request.headers.get("If-None-Match")?.split(",").map((tag) => tag.trim()) ?? [];
+  if (sent.includes(etag)) return new Response(null, { status: 304, headers });
+  return new Response(body, { status: 200, headers: { ...headers, "Content-Type": "application/json" } });
+}
+
 async function routeGET(request: Request) {
   try {
     const session = await requirePropertySession(request, "property.read");
@@ -305,7 +316,7 @@ async function routeGET(request: Request) {
           select number,cleanliness_status as "cleanlinessStatus",service_status as "serviceStatus"
           from rooms where property_id=${session.propertyId}::uuid
         `;
-        return Response.json({ settings: withoutPrivateKeys(mergeLiveRoomState(storedSettings, liveRooms), session) });
+        return conditionalJson(request, session.propertyId, { settings: withoutPrivateKeys(mergeLiveRoomState(storedSettings, liveRooms), session) });
       }
 
       // Properties created before application_settings was introduced already

@@ -22,6 +22,7 @@ import { roomInventory } from "@/server/rates/inventory";
 import { describeNoteChanges, logReservationActivity, money } from "@/server/activity/reservation-activity";
 import { withRequestContext } from "@/server/db/request-context";
 import { occupiedUntilSql } from "@/server/reservations/occupied-until";
+import { findSettingsRoomType, insertSettingsRoomType } from "@/server/rates/settings-room-types";
 
 /**
  * The operational UI needs a real property-scoped read model after refresh.
@@ -59,7 +60,7 @@ async function routeGET(request: Request) {
         checkInDate: string; checkoutDate: string; source: string | null; status: string; rateCode: string | null; otaPaymentStatus: string | null;
         taxRateBasisPoints: number; taxExempt: boolean; adults: number; children: number; petCount: number; servicePetCount: number; roomRentCents: number; roomTaxCents: number | null; balanceCents: number; checkedOutDate: string | null; bookedDate: string; rawNotes: string | null; commissionBasisPoints: number; commissionCents: number; commissionPaidCents: number; collectedCents: number; noShowFeeCents: number;
         deposit: (DepositRecord & { transactions: DepositTransactionRecord[] }) | null;
-        reservationRooms: Array<{ id: string; roomNumber: string | null; roomTypeId: string; roomTypeName: string | null; status: string; guestId: string | null; guestName: string | null }>;
+        reservationRooms: Array<{ id: string; roomNumber: string | null; roomTypeId: string; roomTypeSettingsId: string | null; roomTypeName: string | null; status: string; guestId: string | null; guestName: string | null }>;
         extraGuests: Array<{ id: string; name: string; driverLicenseNumber: string | null }>;
       }>>`
         select r.id,r.version,r.confirmation_number as "confirmationNumber",r.main_guest_id as "guestId",r.company_id as "companyId",(select c.name from companies c where c.id=r.company_id) as "companyName",g.first_name as "firstName",g.last_name as "lastName",g.phone,
@@ -89,7 +90,7 @@ async function routeGET(request: Request) {
           coalesce((select sum(c.amount_cents) from charges c join folios f on f.id=c.folio_id where f.reservation_id=r.id and c.type='No-show Fee' and c.status='posted'),0)::int as "noShowFeeCents",
           (coalesce((select sum(c.amount_cents+coalesce((select sum(ct.amount_cents) from charge_taxes ct where ct.charge_id=c.id),0)) from charges c join folios f on f.id=c.folio_id where f.reservation_id=r.id and c.status='posted'),0)
             - coalesce((select sum(pa.amount_cents) from payment_allocations pa join folios f on f.id=pa.folio_id where f.reservation_id=r.id),0))::int as "balanceCents",
-          coalesce((select json_agg(json_build_object('id',rrx.id,'roomNumber',room.number,'roomTypeId',rrx.room_type_id,'roomTypeName',rt.name,'status',rrx.status,
+          coalesce((select json_agg(json_build_object('id',rrx.id,'roomNumber',room.number,'roomTypeId',rrx.room_type_id,'roomTypeSettingsId',rt.settings_id,'roomTypeName',rt.name,'status',rrx.status,
               'guestId',(select rg.guest_id from reservation_guests rg where rg.reservation_room_id=rrx.id order by rg."primary" desc, rg.id limit 1),
               'guestName',(select concat(g.first_name,' ',g.last_name) from reservation_guests rg join guests g on g.id=rg.guest_id where rg.reservation_room_id=rrx.id order by rg."primary" desc, rg.id limit 1)) order by rrx.created_at)
             from reservation_rooms rrx left join rooms room on room.id=rrx.room_id left join room_types rt on rt.id=rrx.room_type_id where rrx.reservation_id=r.id),'[]'::json) as "reservationRooms"
@@ -111,8 +112,9 @@ async function routeGET(request: Request) {
         select value from property_settings where property_id=${session.propertyId}::uuid and key='application_settings'
       `;
       const configured = storedSettings(settingsRecord?.value);
-      const settingsRoomTypeId = (room: { roomNumber: string | null; roomTypeId: string; roomTypeName: string | null }) =>
+      const settingsRoomTypeId = (room: { roomNumber: string | null; roomTypeId: string; roomTypeSettingsId: string | null; roomTypeName: string | null }) =>
         configured?.rooms?.find((item) => item.number === room.roomNumber)?.roomTypeId
+        ?? configured?.roomTypes?.find((type) => type.id === room.roomTypeSettingsId)?.id
         ?? configured?.roomTypes?.find((type) => type.name === room.roomTypeName)?.id
         ?? room.roomTypeId;
       return Response.json({ syncedAt, partial: Boolean(since), reservations: records.map((record) => {
@@ -348,10 +350,9 @@ async function productionRoomTypeForSettingsId(tx: TransactionSql, propertyId: s
   const settings = storedSettings(settingsRecord?.value);
   const configuredType = settings?.roomTypes?.find((type) => type.id === roomTypeId);
   if (!configuredType) throw new ReservationRequestError("The selected room type is no longer configured.", 409);
-  let [roomType] = await tx<Array<{ id: string; baseRateCents: number; active: boolean }>>`select id,base_rate_cents as "baseRateCents",active from room_types where property_id=${propertyId}::uuid and name=${configuredType.name} for update`;
-  if (!roomType) {
-    [roomType] = await tx<Array<{ id: string; baseRateCents: number; active: boolean }>>`insert into room_types (property_id,name,short_label,max_occupancy,base_rate_cents,active,sort_order) values (${propertyId}::uuid,${configuredType.name},${configuredType.shortLabel || configuredType.name},${configuredType.maxOccupancy ?? 1},${configuredType.baseRateCents ?? 0},${configuredType.active !== false},0) returning id,base_rate_cents as "baseRateCents",active`;
-  }
+  // Each Settings type has its own row (linked by settings_id), so smoking
+  // and non-smoking variants with the same name stay apart.
+  const roomType = await findSettingsRoomType(tx, propertyId, configuredType) ?? await insertSettingsRoomType(tx, propertyId, configuredType);
   const configuredRooms = settings?.rooms?.filter((room) => room.roomTypeId === configuredType.id) ?? [];
   for (const room of configuredRooms) {
     // Settings describe the room, but cleanliness and service status are live

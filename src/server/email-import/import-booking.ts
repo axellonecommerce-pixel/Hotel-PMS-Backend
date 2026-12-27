@@ -217,7 +217,7 @@ async function placeBooking(tx: TransactionSql, motel: Motel, booking: EmailBook
 
 /** Staff add a booking from Needs review to Arrivals (after freeing a room, adding a source, …). */
 /** What staff fill in on the review card when the email did not say it clearly. */
-export type ReviewCorrections = { roomTotalCents?: number; paymentStatus?: EmailBooking["paymentStatus"] };
+export type ReviewCorrections = { roomTotalCents?: number; paymentStatus?: EmailBooking["paymentStatus"]; firstName?: string; lastName?: string };
 
 export async function addReviewedBooking(sql: Sql, propertyId: string, messageId: string, corrections: ReviewCorrections = {}): Promise<{ entries: ImportEntry[]; error?: string; reservationId?: string }> {
   return sql.begin(async (tx) => {
@@ -227,6 +227,11 @@ export async function addReviewedBooking(sql: Sql, propertyId: string, messageId
     if (!entry?.booking) return { entries: await readImportLog(tx, propertyId), error: "This email has no booking details to add. Enter it with New Arrival." };
     const booking: EmailBooking = { ...entry.booking };
     if (corrections.paymentStatus) booking.paymentStatus = corrections.paymentStatus;
+    // A guest name the email did not give (staff read it in the channel's extranet).
+    if (!booking.firstName && corrections.firstName?.trim()) {
+      booking.firstName = corrections.firstName.trim();
+      booking.lastName = corrections.lastName?.trim() ?? "";
+    }
     // A room price the email did not give: spread over the nights like the email readers do.
     if (!booking.nightlyRatesCents.length && corrections.roomTotalCents && booking.checkIn && booking.checkout && booking.checkout > booking.checkIn) {
       const nights = Math.round((Date.parse(`${booking.checkout}T12:00:00Z`) - Date.parse(`${booking.checkIn}T12:00:00Z`)) / 86_400_000);
@@ -271,6 +276,8 @@ export async function importBookingEmail(sql: Sql, motel: Motel, email: { messag
     const original = sameBooking.find((entry) => entry.reservationId);
     if (booking.kind !== "new") {
       const what = booking.kind === "cancelled" ? "cancelled" : "changed";
+      // The email may not name the channel; the original booking's email does.
+      if (booking.channel === "OTA" && original?.channel) booking.channel = original.channel;
       return review(original
         ? `${booking.channel} ${what} booking ${booking.channelConfirmation ?? booking.confirmation}. Open reservation ${original.confirmationNumber ?? ""} and ${booking.kind === "cancelled" ? "cancel it" : "update the stay"}.`.replace("  ", " ")
         : `${booking.channel} ${what} booking ${booking.channelConfirmation ?? booking.confirmation}, which was not imported here. Find it in Reservations and ${booking.kind === "cancelled" ? "cancel it" : "update it"}.`, booking, original?.reservationId);
