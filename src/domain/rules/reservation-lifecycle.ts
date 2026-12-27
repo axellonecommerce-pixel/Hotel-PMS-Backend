@@ -107,17 +107,49 @@ export function allocateCompanyPayment(amountCents: number, invoices: readonly I
 }
 
 export function nightAuditBlockers(input: {
+  /** Guests still checked in on or after their checkout date, whatever their balance. */
+  overdueDepartureCount?: number;
   unpaidDepartureCount: number;
   unresolvedDepositCount: number;
   openCashShiftCount: number;
   unresolvedOperationalIssueCount: number;
 }) {
   const blockers: string[] = [];
+  if (input.overdueDepartureCount) blockers.push("OVERDUE_DEPARTURES");
   if (input.unpaidDepartureCount) blockers.push("UNPAID_DEPARTURES");
   if (input.unresolvedDepositCount) blockers.push("UNRESOLVED_DEPOSITS");
   if (input.openCashShiftCount) blockers.push("OPEN_CASH_SHIFTS");
   if (input.unresolvedOperationalIssueCount) blockers.push("OPERATIONAL_ISSUES");
   return blockers;
+}
+
+const BLOCKER_TEXT: Record<string, string> = {
+  UNPAID_DEPARTURES: "a departing guest still owes money",
+  UNRESOLVED_DEPOSITS: "a security deposit is still held for a departed stay",
+  OPEN_CASH_SHIFTS: "a cash shift is still open",
+  OPERATIONAL_ISSUES: "a critical maintenance issue is open",
+};
+
+/** What the front desk must do before the Night Audit can close the day, in plain words. */
+export function nightAuditBlockedDetail(blockers: readonly string[], overdueRooms: readonly string[] = []) {
+  const parts = blockers.map((code) => {
+    if (code === "OVERDUE_DEPARTURES") {
+      const rooms = overdueRooms.length ? ` (${overdueRooms.length === 1 ? "Room" : "Rooms"} ${overdueRooms.join(", ")})` : "";
+      return `a guest is still checked in past their checkout date${rooms}: check them out or extend the stay`;
+    }
+    return BLOCKER_TEXT[code] ?? code;
+  });
+  return `Night Audit stopped: ${parts.join("; ")}.`;
+}
+
+/**
+ * A new booking cannot start on a day the Night Audit already closed: that
+ * day's arrivals were processed (no-shows released, room nights posted), so a
+ * booking dated then would never be checked in or marked No Show.
+ */
+export function closedCheckInMessage(checkInDate: string, businessDate: string) {
+  if (checkInDate >= businessDate) return null;
+  return `Check-in cannot be before the current business date (${businessDate}); ${checkInDate} is already closed by the Night Audit. Use ${businessDate} or a later date.`;
 }
 
 export function planNoShow(input: {

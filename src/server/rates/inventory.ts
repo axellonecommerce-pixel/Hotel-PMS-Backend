@@ -1,6 +1,7 @@
 import type { Sql, TransactionSql } from "postgres";
 
 import { addDays } from "@/server/rates/rate-calendar";
+import { occupiedUntilSql } from "@/server/reservations/occupied-until";
 
 type Db = Sql | TransactionSql<Record<string, never>>;
 type StoredSettings = { roomTypes?: Array<{ id: string; name: string; active?: boolean }>; rooms?: Array<{ number: string; roomTypeId: string }> };
@@ -45,11 +46,11 @@ export async function roomInventory(db: Db, propertyId: string, start: string, e
     where mo.property_id=${propertyId}::uuid and mo.rentable=false and mo.status not in ('completed','resolved','cancelled')
   `;
   const stays = await db<Array<{ number: string | null; typeName: string; arrival: string; occupiedUntil: string }>>`
-    select room.number, rt.name as "typeName", rs.arrival_date::text as arrival, greatest(rs.departure_date, rs.arrival_date + 1)::text as "occupiedUntil"
+    select room.number, rt.name as "typeName", rs.arrival_date::text as arrival, ${db.unsafe(occupiedUntilSql("rs"))}::text as "occupiedUntil"
     from reservation_rooms rr join reservations rs on rs.id=rr.reservation_id join room_types rt on rt.id=rr.room_type_id
     left join rooms room on room.id=rr.room_id
     where rr.property_id=${propertyId}::uuid and rr.status in ('reserved','checked_in') and rs.status in ('reserved','checked_in')
-      and rs.arrival_date < ${endExclusive}::date and greatest(rs.departure_date, rs.arrival_date + 1) > ${start}::date
+      and rs.arrival_date < ${endExclusive}::date and ${db.unsafe(occupiedUntilSql("rs"))} > ${start}::date
   `;
   const limits = await db<Array<{ roomTypeId: string; stayDate: string; sellLimit: number | null }>>`
     select room_type_id as "roomTypeId", stay_date::text as "stayDate", sell_limit as "sellLimit"

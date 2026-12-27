@@ -5,7 +5,7 @@ import type { TransactionSql } from "postgres";
 
 import { db } from "@/server/db/client";
 import { calculateCommissionCents, calculateOtaBreakdown, otaCommissionApplies, otaCommissionRules } from "@/domain/rules/commission";
-import { applyStackedPromotions, type Promotion } from "@/domain/rules/reservation-lifecycle";
+import { applyStackedPromotions, closedCheckInMessage, type Promotion } from "@/domain/rules/reservation-lifecycle";
 import { canUseRateCode } from "@/domain/rules/rate-code";
 import { calculateTaxCents } from "@/domain/rules/tax";
 import { propertyAccessResponse, requirePropertySession } from "@/server/auth/property-session";
@@ -21,6 +21,7 @@ import { addDays, rateCalendarDays, rateCalendarRestriction } from "@/server/rat
 import { roomInventory } from "@/server/rates/inventory";
 import { describeNoteChanges, logReservationActivity, money } from "@/server/activity/reservation-activity";
 import { withRequestContext } from "@/server/db/request-context";
+import { occupiedUntilSql } from "@/server/reservations/occupied-until";
 
 /**
  * The operational UI needs a real property-scoped read model after refresh.
@@ -471,7 +472,7 @@ async function checkRoomLine(tx: TransactionSql, session: PropertySession, paylo
       and not exists (
         select 1 from reservation_rooms rr join reservations rs on rs.id=rr.reservation_id
         where rr.room_id=r.id and rr.status in ('reserved','checked_in') and rs.status in ('reserved','checked_in')
-          and rs.arrival_date < ${occupiedUntil}::date and greatest(rs.departure_date, rs.arrival_date + 1) > ${payload.checkInDate}::date
+          and rs.arrival_date < ${occupiedUntil}::date and ${tx.unsafe(occupiedUntilSql("rs"))} > ${payload.checkInDate}::date
       ) and not exists (
         select 1 from maintenance_orders mo
         where mo.room_id=r.id and mo.rentable=false and mo.status not in ('completed','resolved','cancelled')
@@ -488,7 +489,7 @@ async function checkRoomLine(tx: TransactionSql, session: PropertySession, paylo
     select count(*)::int as count from reservation_rooms rr join reservations rs on rs.id=rr.reservation_id
     where rr.property_id=${session.propertyId}::uuid and rr.room_type_id=${roomType.id}::uuid and rr.room_id is null
       and rr.status in ('reserved','checked_in') and rs.status in ('reserved','checked_in')
-      and rs.arrival_date < ${occupiedUntil}::date and greatest(rs.departure_date, rs.arrival_date + 1) > ${payload.checkInDate}::date
+      and rs.arrival_date < ${occupiedUntil}::date and ${tx.unsafe(occupiedUntilSql("rs"))} > ${payload.checkInDate}::date
   `;
   if (roomsForType.length - unassigned.count < line.roomCount) throw new ReservationRequestError("That room type no longer has enough inventory for those dates.", 409);
   // A day-use stay is priced as one room charge for its arrival date.
@@ -506,6 +507,8 @@ async function checkRoomLine(tx: TransactionSql, session: PropertySession, paylo
  * email), so Rate Calendar closings and rooms-to-sell caps do not apply.
  */
 export async function createProductionReservationTransaction(tx: TransactionSql, session: PropertySession, payload: ReservationPayload, options: { alreadySold?: boolean } = {}) {
+  const closedCheckIn = closedCheckInMessage(payload.checkInDate, await propertyBusinessDate(tx, session.propertyId));
+  if (closedCheckIn) throw new ReservationRequestError(closedCheckIn, 409);
   await validateProductionRateCode(tx, session.propertyId, payload.rateCode);
   // Equal dates are a day-use stay: one room charge, and the room is held for
   // its arrival date. Overlap checks treat every day-use stay the same way.
@@ -1140,7 +1143,7 @@ async function updateProductionReservation(
                 select 1 from reservation_rooms other_rr join reservations other on other.id=other_rr.reservation_id
                 where other_rr.room_id=rr.room_id and other.id<>${id}::uuid
                   and other_rr.status in ('reserved','checked_in') and other.status in ('reserved','checked_in')
-                  and other.arrival_date < ${endNight}::date and greatest(other.departure_date, other.arrival_date + 1) > ${firstNight}::date
+                  and other.arrival_date < ${endNight}::date and ${tx.unsafe(occupiedUntilSql("other"))} > ${firstNight}::date
               ) or exists (
                 select 1 from maintenance_orders mo
                 where mo.room_id=rr.room_id and mo.rentable=false and mo.status not in ('completed','resolved','cancelled')

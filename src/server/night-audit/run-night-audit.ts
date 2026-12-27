@@ -1,6 +1,6 @@
 import type { TransactionSql } from "postgres";
 
-import { nightAuditBlockers } from "@/domain/rules/reservation-lifecycle";
+import { nightAuditBlockedDetail, nightAuditBlockers } from "@/domain/rules/reservation-lifecycle";
 import { postProductionLedger, reversalBusinessDate } from "@/server/finance/production-finance";
 import { readReservationCommission, setReservationCommission } from "@/server/finance/ota-commission";
 import { logReservationActivity, money } from "@/server/activity/reservation-activity";
@@ -35,7 +35,10 @@ async function releaseUnarrivedReservations(tx: Tx, propertyId: string, business
   const reservations = await tx<Array<{ id: string; notes: string | null }>>`
     select id,notes from reservations
     where property_id=${propertyId}::uuid and status='reserved'
-      and arrival_date=${businessDate}::date
+      -- Earlier arrivals too: a booking dated before a day that was already
+      -- closed (or reinstated and still not checked in) is released now
+      -- instead of staying Reserved forever.
+      and arrival_date<=${businessDate}::date
     for update
   `;
   for (const reservation of reservations) {
@@ -128,8 +131,18 @@ export async function runNightAudit(tx: Tx, input: { propertyId: string; trigger
     order by business_date limit 1 for update
   `;
   if (!day) throw new Error("There is no open business day.");
-  const [counts] = await tx<Array<{ unpaidDepartures: number; unresolvedDeposits: number; openCashShifts: number; operationalIssues: number }>>`
+  const [counts] = await tx<Array<{ unpaidDepartures: number; overdueRooms: string[]; unresolvedDeposits: number; openCashShifts: number; operationalIssues: number }>>`
     select
+      -- Guests still checked in on or after their checkout date: the day
+      -- cannot close until they are checked out or their stay is extended,
+      -- even with a $0 balance (otherwise their room shows as free and the
+      -- extra nights are never charged).
+      coalesce((select array_agg(distinct coalesce(room.number, 'Unassigned') order by coalesce(room.number, 'Unassigned'))
+        from reservations r
+        join reservation_rooms rr on rr.reservation_id=r.id
+        left join rooms room on room.id=rr.room_id
+        where r.property_id=${input.propertyId}::uuid and r.status='checked_in'
+          and rr.status='checked_in' and r.departure_date<=${day.businessDate}::date), '{}') as "overdueRooms",
       (select count(distinct r.id) from reservations r
         join reservation_rooms rr on rr.reservation_id=r.id
         where r.property_id=${input.propertyId}::uuid and r.company_id is null
@@ -154,6 +167,7 @@ export async function runNightAudit(tx: Tx, input: { propertyId: string; trigger
       (select count(*) from maintenance_orders where property_id=${input.propertyId}::uuid and status not in ('completed','resolved','cancelled') and priority='critical')::int as "operationalIssues"
   `;
   const blockers = nightAuditBlockers({
+    overdueDepartureCount: counts.overdueRooms.length,
     unpaidDepartureCount: counts.unpaidDepartures,
     unresolvedDepositCount: counts.unresolvedDeposits,
     openCashShiftCount: counts.openCashShifts,
@@ -166,13 +180,13 @@ export async function runNightAudit(tx: Tx, input: { propertyId: string; trigger
   `;
   const steps: NightAuditStep[] = [{
     step: "Checked blockers",
-    detail: blockers.length ? `Blocked: ${blockers.join(", ")}` : "No unpaid departures, unresolved deposits, or critical maintenance.",
+    detail: blockers.length ? nightAuditBlockedDetail(blockers, counts.overdueRooms) : "No overdue or unpaid departures, unresolved deposits, or critical maintenance.",
     status: blockers.length ? "blocked" : "done",
   }];
   if (blockers.length) {
     await tx`update night_audit_runs set completed_at=now(),summary=${tx.json(steps)} where id=${run.id}::uuid`;
     await tx`insert into notifications (property_id,recipient_role,type,title,message,resource_type,resource_id)
-      values (${input.propertyId}::uuid,'manager','NIGHT_AUDIT_FAILED','Night Audit needs attention',${`Resolve: ${blockers.join(", ")}`},'night_audit_run',${run.id}::uuid)`;
+      values (${input.propertyId}::uuid,'manager','NIGHT_AUDIT_FAILED','Night Audit needs attention',${nightAuditBlockedDetail(blockers, counts.overdueRooms)},'night_audit_run',${run.id}::uuid)`;
     return { runId: run.id, status: "failed" as const, businessDate: day.businessDate, blockers, steps };
   }
   // Reservations that were due to arrive today but never checked in are
@@ -210,7 +224,7 @@ export async function runNightAudit(tx: Tx, input: { propertyId: string; trigger
     returning r.number
   `;
   const occupiedRooms = dirtied.map((room) => room.number).sort((left, right) => left.localeCompare(right, undefined, { numeric: true }));
-  steps.push({ step: "Marked occupied rooms dirty", detail: occupiedRooms.length ? `Rooms ${occupiedRooms.join(", ")} need service.` : "All occupied rooms were already marked for service.", status: "done" });
+  steps.push({ step: "Marked occupied rooms dirty", detail: occupiedRooms.length ? `${occupiedRooms.length === 1 ? "Room" : "Rooms"} ${occupiedRooms.join(", ")} ${occupiedRooms.length === 1 ? "needs" : "need"} service.` : "All occupied rooms were already marked for service.", status: "done" });
   const [due] = await tx<Array<{ departures: number; arrivals: number }>>`
     select
       count(*) filter (where status='checked_in' and departure_date=(${day.businessDate}::date+1))::int as departures,

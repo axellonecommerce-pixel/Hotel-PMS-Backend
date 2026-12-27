@@ -6,6 +6,7 @@ import { propertyAccessResponse, requirePropertySession } from "@/server/auth/pr
 import { hasProductionDatabase, productionSql } from "@/server/db/production";
 import { calculateAvailabilityRateCents } from "@/domain/rules/availability";
 import { withRequestContext } from "@/server/db/request-context";
+import { occupiedUntilSql } from "@/server/reservations/occupied-until";
 
 const querySchema = z.object({
   checkIn: z.string().regex(/^\d{4}-\d{2}-\d{2}$/),
@@ -88,7 +89,7 @@ async function routeGET(request: Request) {
           where rr.room_id=r.id and rr.status in ('reserved','checked_in')
             and rs.status in ('reserved','checked_in')
             and rs.arrival_date < ${occupiedUntil}::date
-            and greatest(rs.departure_date, rs.arrival_date + 1) > ${parsed.data.checkIn}::date
+            and ${productionSql().unsafe(occupiedUntilSql("rs"))} > ${parsed.data.checkIn}::date
         )
         and not exists (
           select 1 from maintenance_orders mo
@@ -106,7 +107,7 @@ async function routeGET(request: Request) {
       join room_types rt on rt.id=rr.room_type_id
       where rr.property_id=${session.propertyId}::uuid and rr.room_id is null
         and rr.status in ('reserved','checked_in') and rs.status in ('reserved','checked_in')
-        and rs.arrival_date < ${occupiedUntil}::date and greatest(rs.departure_date, rs.arrival_date + 1) > ${parsed.data.checkIn}::date
+        and rs.arrival_date < ${occupiedUntil}::date and ${productionSql().unsafe(occupiedUntilSql("rs"))} > ${parsed.data.checkIn}::date
       group by rt.name
     `;
     // Smoking/non-smoking variants share a database type name, so assign

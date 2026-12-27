@@ -4,7 +4,9 @@ import {
   allocateCompanyPayment,
   applyStackedPromotions,
   canDeleteFolio,
+  closedCheckInMessage,
   createNightlyPostings,
+  nightAuditBlockedDetail,
   nightAuditBlockers,
   planRoomChargeMove,
   planNoShow,
@@ -87,6 +89,33 @@ test("Night Audit reports every blocking category", () => {
     openCashShiftCount: 1,
     unresolvedOperationalIssueCount: 0,
   })).toEqual(["UNPAID_DEPARTURES", "UNRESOLVED_DEPOSITS", "OPEN_CASH_SHIFTS"]);
+});
+
+test("A new booking cannot check in on a day the Night Audit closed", () => {
+  expect(closedCheckInMessage("2026-12-26", "2026-12-26")).toBeNull();
+  expect(closedCheckInMessage("2027-01-05", "2026-12-26")).toBeNull();
+  expect(closedCheckInMessage("2026-12-14", "2026-12-15")).toBe(
+    "Check-in cannot be before the current business date (2026-12-15); 2026-12-14 is already closed by the Night Audit. Use 2026-12-15 or a later date.",
+  );
+  // The email import moves a refused booking to Review with this message, and
+  // only retries another room type for "no room available" errors.
+  expect(closedCheckInMessage("2026-12-14", "2026-12-15")).not.toMatch(/inventory|available|rooms? of this type/i);
+});
+
+test("Night Audit stops for a guest past checkout even with a $0 balance", () => {
+  expect(nightAuditBlockers({
+    overdueDepartureCount: 1,
+    unpaidDepartureCount: 0,
+    unresolvedDepositCount: 0,
+    openCashShiftCount: 0,
+    unresolvedOperationalIssueCount: 0,
+  })).toEqual(["OVERDUE_DEPARTURES"]);
+  expect(nightAuditBlockedDetail(["OVERDUE_DEPARTURES"], ["121"])).toBe(
+    "Night Audit stopped: a guest is still checked in past their checkout date (Room 121): check them out or extend the stay.",
+  );
+  expect(nightAuditBlockedDetail(["OVERDUE_DEPARTURES", "UNPAID_DEPARTURES"], ["104", "121"])).toBe(
+    "Night Audit stopped: a guest is still checked in past their checkout date (Rooms 104, 121): check them out or extend the stay; a departing guest still owes money.",
+  );
 });
 
 test("No Show immediately releases every reserved room and optionally posts a fee", () => {

@@ -7,6 +7,7 @@ import { readReservationCommission, setReservationCommission } from "@/server/fi
 import { postProductionLedger, propertyBusinessDate } from "@/server/finance/production-finance";
 import { logReservationActivity, money } from "@/server/activity/reservation-activity";
 import { withRequestContext } from "@/server/db/request-context";
+import { occupiedUntilSql } from "@/server/reservations/occupied-until";
 
 type Tx = TransactionSql<Record<string, never>>;
 
@@ -115,7 +116,7 @@ async function routePOST(request: Request, context: { params: Promise<{ reservat
           select rr.id from reservation_rooms rr join reservations r on r.id=rr.reservation_id
           where rr.property_id=${session.propertyId}::uuid and rr.room_id=${destination.id}::uuid and rr.id<>${reservationRoom.id}::uuid
             and rr.status in ${tx(reservation.status === "checked_out" ? ["reserved", "checked_in", "checked_out"] : ["reserved", "checked_in"])} and r.status in ${tx(reservation.status === "checked_out" ? ["reserved", "checked_in", "checked_out"] : ["reserved", "checked_in"])}
-            and r.arrival_date<greatest(${reservation.departureDate}::date, ${reservation.arrivalDate}::date + 1) and greatest(r.departure_date, r.arrival_date + 1)>${reservation.arrivalDate}::date
+            and r.arrival_date<greatest(${reservation.departureDate}::date, ${reservation.arrivalDate}::date + 1) and ${tx.unsafe(occupiedUntilSql("r"))}>${reservation.arrivalDate}::date
           limit 1 for update of rr
         `;
         if (occupied) throw new MoveError(`Room ${destination.number} is already booked for these dates.`);
