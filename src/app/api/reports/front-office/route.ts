@@ -1,3 +1,4 @@
+import { rentableRoomsSql } from "@/server/reports/rooms-sold";
 import { z } from "zod";
 
 import { propertyAccessResponse, requirePropertySession } from "@/server/auth/property-session";
@@ -83,7 +84,7 @@ async function routeGET(request: Request) {
 
     if (view === "arrivals" || view === "departures") {
       const arrivals = view === "arrivals";
-      const records = await sql<Array<{ id: string; date: string; confirmation: string; guest: string; rooms: string; roomType: string; nights: number; source: string; ratePlan: string; status: string; billTo: string; totalCents: number; balanceCents: number; checkInDate: string; departedTime: string; arCents: number; roomCount: number }>>`
+      const records = await sql<Array<{ id: string; date: string; confirmation: string; guest: string; rooms: string; roomType: string; nights: number; source: string; ratePlan: string; status: string; billTo: string; totalCents: number; balanceCents: number; checkInDate: string; departedTime: string; arCents: number; roomCount: number; overdue: boolean }>>`
         select r.id, (case when ${arrivals} then r.arrival_date else r.departure_date end)::text as date, r.confirmation_number as confirmation,
           g.first_name||' '||g.last_name as guest, ${roomList} as rooms, ${roomTypes} as "roomType",
           (r.departure_date - r.arrival_date)::int as nights, coalesce(bs.name,'Direct') as source,
@@ -94,7 +95,10 @@ async function routeGET(request: Request) {
           r.arrival_date::text as "checkInDate",
           coalesce((select to_char(max(rrx.checked_out_at) at time zone p.timezone,'HH12:MI AM') from reservation_rooms rrx where rrx.reservation_id=r.id),'') as "departedTime",
           coalesce((select sum(pay.amount_cents) from payments pay where pay.reservation_id=r.id and upper(pay.method)='DIRECT BILL'),0)::int as "arCents",
-          greatest(1,(select count(*) from reservation_rooms rrc where rrc.reservation_id=r.id))::int as "roomCount"
+          greatest(1,(select count(*) from reservation_rooms rrc where rrc.reservation_id=r.id))::int as "roomCount",
+          -- Still Reserved after its arrival day closed: the guest never came
+          -- (night audit releases it as a no-show at the next close).
+          (r.status='reserved' and r.arrival_date < coalesce((select bd.business_date from business_days bd where bd.property_id=r.property_id and bd.status='open' order by bd.business_date limit 1), current_date)) as overdue
         from reservations r join guests g on g.id=r.main_guest_id join properties p on p.id=r.property_id
         left join booking_sources bs on bs.id=r.booking_source_id left join companies c on c.id=r.company_id
         where r.property_id=${propertyId}::uuid and r.status not in ('cancelled')
@@ -102,24 +106,25 @@ async function routeGET(request: Request) {
           and (case when ${arrivals} then r.arrival_date else r.departure_date end) between ${startDate}::date and ${endDate}::date
         order by date, rooms
       `;
-      const rows = records.map((record) => ({ ...record, status: arrivals ? statusLabel(record.status) : record.status === "checked_out" ? "Departed" : record.status === "checked_in" ? "Pending Depart" : statusLabel(record.status) }));
-      const done = records.filter((record) => record.status === (arrivals ? "reserved" : "checked_in")).length;
+      const rows = records.map(({ overdue, ...record }) => ({ ...record, status: overdue ? "Overdue (never checked in)" : arrivals ? statusLabel(record.status) : record.status === "checked_out" ? "Departed" : record.status === "checked_in" ? "Pending Depart" : statusLabel(record.status) }));
+      const done = records.filter((record) => !record.overdue && record.status === (arrivals ? "reserved" : "checked_in")).length;
+      const overdue = records.filter((record) => record.overdue).length;
       if (!arrivals) {
         // HotelKey Departures List layout.
         return respond(
           [{ label: "Total", value: records.length, format: "number" }, { label: "Rooms", value: sum(records, (row) => row.roomCount), format: "number" }, { label: "Pending Depart", value: done, format: "number" }, { label: "Departed", value: records.filter((row) => row.status === "checked_out").length, format: "number" }, { label: "Open Balance", value: sum(records, (row) => Math.max(0, row.balanceCents)), format: "money" }],
           [{ key: "confirmation", label: "Confirmation No" }, { key: "rooms", label: "Room Number" }, { key: "guest", label: "Guest Name" }, { key: "checkInDate", label: "Check In Date", format: "date" }, { key: "status", label: "Status", format: "status" }, money("arCents", "ARR"), money("balanceCents", "Balance"), { key: "departedTime", label: "Departed Time" }],
           rows,
-          "Stays departing in the range. ARR is the amount moved to accounts receivable (direct bill) at checkout.",
+          "Stays departing in the range. ARR is the amount moved to accounts receivable (direct bill) at checkout. Balance is for the whole stay. Overdue = a booking still Reserved after its arrival day closed; the next night audit marks it a no-show.",
         );
       }
       return respond(
         arrivals
-          ? [{ label: "Arrivals", value: records.length, format: "number" }, { label: "Rooms", value: sum(records, (row) => row.roomCount), format: "number" }, { label: "Still Due In", value: done, format: "number" }, { label: "Room Nights", value: sum(records, (row) => row.nights), format: "number" }, { label: "Balance Due", value: sum(records, (row) => Math.max(0, row.balanceCents)), format: "money" }]
+          ? [{ label: "Arrivals", value: records.length, format: "number" }, { label: "Rooms", value: sum(records, (row) => row.roomCount), format: "number" }, { label: "Still Due In", value: done, format: "number" }, { label: "Overdue", value: overdue, format: "number" }, { label: "Room Nights", value: sum(records, (row) => row.nights), format: "number" }, { label: "Balance Due (Whole Stay)", value: sum(records, (row) => Math.max(0, row.balanceCents)), format: "money" }]
           : [{ label: "Departures", value: records.length, format: "number" }, { label: "Still Due Out", value: done, format: "number" }, { label: "Checked Out", value: records.filter((row) => row.status === "checked_out").length, format: "number" }, { label: "Open Balance", value: sum(records, (row) => Math.max(0, row.balanceCents)), format: "money" }],
         [{ key: "date", label: arrivals ? "Arrival" : "Departure", format: "date" }, { key: "confirmation", label: "Confirmation" }, { key: "guest", label: "Guest" }, { key: "rooms", label: "Room" }, { key: "roomType", label: "Room Type" }, count("nights", "Nights"), { key: "source", label: "Source" }, { key: "ratePlan", label: "Rate Plan" }, { key: "billTo", label: "Bill To" }, { key: "status", label: "Status", format: "status" }, money("totalCents", "Folio Total"), money("balanceCents", "Balance")],
         rows,
-        arrivals ? "Lists every booking arriving in the range except cancellations. No-shows stay listed with their status." : "Lists stays scheduled to depart in the range. Company stays are billed to the company at checkout.",
+        arrivals ? "Lists every booking arriving in the range except cancellations. No-shows stay listed with their status. Overdue = still Reserved after its arrival day closed; the next night audit marks it a no-show. Balance Due is for the whole stay, including nights not stayed yet; In House Guest Balances and the Final Audit count only charges up to the day." : "Lists stays scheduled to depart in the range. Company stays are billed to the company at checkout.",
       );
     }
 
@@ -413,13 +418,14 @@ async function routeGET(request: Request) {
     }
 
     if (view === "revenue-by-room-type") {
-      const days = Math.round((Date.parse(`${endDate}T12:00:00Z`) - Date.parse(`${startDate}T12:00:00Z`)) / 86_400_000) + 1;
       // Occupancy and RevPAR use rentable rooms, like the Occupancy and
       // Revenue Performance reports, so the three always agree.
-      const records = await sql<Array<{ id: string; roomType: string; rooms: number; rentableRooms: number; nights: number; revenueCents: number }>>`
+      const records = await sql<Array<{ id: string; roomType: string; rooms: number; rentableRooms: number; rentableNights: number; nights: number; revenueCents: number }>>`
         select rt.id, rt.name as "roomType",
           (select count(*) from rooms ro where ro.room_type_id=rt.id and ro.active)::int as rooms,
           (select count(*) from rooms ro where ro.room_type_id=rt.id and ro.active and ro.service_status='rentable')::int as "rentableRooms",
+          -- Rentable rooms of this type each night (none before the motel started on InnSeva).
+          (select coalesce(sum(${rentableRoomsSql(sql, propertyId, sql`rt.id`)}),0) from generate_series(${startDate}::date,${endDate}::date,'1 day'::interval) as days(day))::int as "rentableNights",
           count(c.id)::int as nights, coalesce(sum(c.amount_cents),0)::int as "revenueCents"
         from room_types rt
         left join reservation_rooms rr on rr.room_type_id=rt.id
@@ -430,17 +436,17 @@ async function routeGET(request: Request) {
       const rows = records.map((record) => ({
         ...record,
         adrCents: record.nights ? Math.round(record.revenueCents / record.nights) : 0,
-        occupancy: record.rentableRooms ? (record.nights / (record.rentableRooms * days)) * 100 : 0,
-        revParCents: record.rentableRooms ? Math.round(record.revenueCents / (record.rentableRooms * days)) : 0,
+        occupancy: record.rentableNights ? (record.nights / record.rentableNights) * 100 : 0,
+        revParCents: record.rentableNights ? Math.round(record.revenueCents / record.rentableNights) : 0,
       }));
-      const totalRooms = sum(records, (row) => row.rentableRooms);
+      const rentableNights = sum(records, (row) => row.rentableNights);
       const nights = sum(records, (row) => row.nights);
       const revenue = sum(records, (row) => row.revenueCents);
       return respond(
-        [{ label: "Room Nights Sold", value: nights, format: "number" }, { label: "Room Revenue", value: revenue, format: "money" }, { label: "ADR", value: nights ? Math.round(revenue / nights) : 0, format: "money" }, { label: "Occupancy", value: totalRooms ? (nights / (totalRooms * days)) * 100 : 0, format: "percent" }],
-        [{ key: "roomType", label: "Room Type" }, count("rooms", "Rooms"), count("nights", "Nights Sold"), count("rentableRooms", "Rentable"), { key: "occupancy", label: "Occupancy (Rentable)", format: "percent", align: "right" }, money("revenueCents", "Room Revenue"), money("adrCents", "ADR"), money("revParCents", "RevPAR")],
+        [{ label: "Room Nights Sold", value: nights, format: "number" }, { label: "Room Revenue", value: revenue, format: "money" }, { label: "ADR", value: nights ? Math.round(revenue / nights) : 0, format: "money" }, { label: "Occupancy", value: rentableNights ? (nights / rentableNights) * 100 : 0, format: "percent" }],
+        [{ key: "roomType", label: "Room Type" }, count("rooms", "Rooms"), count("nights", "Nights Sold"), count("rentableRooms", "Rentable Now"), { key: "occupancy", label: "Occupancy (Rentable)", format: "percent", align: "right" }, money("revenueCents", "Room Revenue"), money("adrCents", "ADR"), money("revParCents", "RevPAR")],
         rows,
-        "Posted room rent by stay date. Cancelled, no-show, and shortened nights are voided and excluded.",
+        "Posted room rent by stay date. Cancelled, no-show, and shortened nights are voided and excluded. Occupancy and RevPAR divide by each night's rentable rooms (rooms out of order that night are not rentable); nights before the motel started on InnSeva are left out.",
       );
     }
 
@@ -598,7 +604,7 @@ async function routeGET(request: Request) {
         [{ label: "Departure Cleans", value: sum(rows, (row) => row.departures), format: "number" }, { label: "Stayover Services", value: sum(rows, (row) => row.stayovers), format: "number" }, { label: "Peak Housekeepers", value: Math.max(0, ...rows.map((row) => row.housekeepersNeeded)), format: "number" }],
         [{ key: "date", label: "Date", format: "date" }, count("occupied", "Occupied"), count("arrivals", "Arrivals"), count("departures", "Departures"), count("stayovers", "Stayovers"), count("cleanings", "Rooms to Clean"), count("credits", "Credits"), count("housekeepersNeeded", "Housekeepers Needed")],
         rows,
-        "Expected workload from current reservations. Housekeepers needed assumes 14 credits per housekeeper per day (departure clean 1.0, stayover service 0.5). Arrivals are shown for planning; their rooms are already clean, so they add no work.",
+        "Expected workload from current reservations, for today and the days ahead. The Total row adds up rooms to clean and credits; Housekeepers Needed is per day, so it has no total (see Peak Housekeepers). Housekeepers needed assumes 14 credits per housekeeper per day (departure clean 1.0, stayover service 0.5). Arrivals are shown for planning; their rooms are already clean, so they add no work.",
       );
     }
 

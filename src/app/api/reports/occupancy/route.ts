@@ -3,7 +3,7 @@ import { z } from "zod";
 import { propertyAccessResponse, requirePropertySession } from "@/server/auth/property-session";
 import { hasProductionDatabase, productionSql } from "@/server/db/production";
 import { withRequestContext } from "@/server/db/request-context";
-import { bookedOvernightRoomsSql, chargedNoShowRoomsSql, compRoomsSql, dayUseRoomsSoldSql, overnightRoomsSoldSql } from "@/server/reports/rooms-sold";
+import { bookedOvernightRoomsSql, chargedNoShowRoomsSql, compRoomsSql, dayUseRoomsSoldSql, overnightRoomsSoldSql, rentableRoomsSql } from "@/server/reports/rooms-sold";
 
 const querySchema = z.object({
   startDate: z.string().regex(/^\d{4}-\d{2}-\d{2}$/),
@@ -32,8 +32,9 @@ async function routeGET(request: Request) {
         count(*) filter (where cleanliness_status <> 'clean')::int as "dirtyRooms"
       from rooms where property_id=${session.propertyId}::uuid and active=true
     `;
-    const daily = await productionSql()<Array<{ date: string; occupied: number; dayUse: number; noShows: number; comp: number; booked: number; arrivals: number; departures: number; cleaned: number }>>`
+    const daily = await productionSql()<Array<{ date: string; occupied: number; dayUse: number; noShows: number; comp: number; booked: number; arrivals: number; departures: number; cleaned: number; rentable: number }>>`
       select day::date::text as date,
+        ${rentableRoomsSql(productionSql(), session.propertyId)} as rentable,
         ${overnightRoomsSoldSql(productionSql(), session.propertyId)} as occupied,
         ${dayUseRoomsSoldSql(productionSql(), session.propertyId)} as "dayUse",
         ${chargedNoShowRoomsSql(productionSql(), session.propertyId)} as "noShows",
@@ -52,28 +53,32 @@ async function routeGET(request: Request) {
       order by day
     `;
     const totalRooms = inventory?.totalRooms ?? 0;
-    const rentableRooms = inventory?.rentableRooms ?? 0;
     const dirtyRooms = inventory?.dirtyRooms ?? 0;
-    const rows = daily.map((record) => ({
+    // Nights before the motel started on InnSeva have no rentable rooms to
+    // measure: they are left out, so they do not pull the average down.
+    const counted = daily.filter((record) => record.rentable > 0 || record.occupied > 0);
+    const rows = counted.map((record) => ({
       id: record.date,
       date: record.date,
       occupied: record.occupied,
       arrival: record.arrivals,
       departures: record.departures,
       cleaned: record.cleaned,
-      available: Math.max(0, rentableRooms - Math.max(record.occupied, record.booked)),
+      rentable: record.rentable,
+      available: Math.max(0, record.rentable - Math.max(record.occupied, record.booked)),
       dayUse: record.dayUse,
       noShows: record.noShows,
       comp: record.comp,
-      occupancyRate: rentableRooms ? (record.occupied / rentableRooms) * 100 : 0,
+      occupancyRate: record.rentable ? (record.occupied / record.rentable) * 100 : 0,
     })).reverse();
-    const occupancyRates = rows.map((row) => Number(row.occupancyRate));
+    const occupiedNights = counted.reduce((sum, record) => sum + record.occupied, 0);
+    const rentableNights = counted.reduce((sum, record) => sum + record.rentable, 0);
     return Response.json({
       report: {
         metrics: [
           { label: "Dirty Now", value: dirtyRooms, format: "number" },
-          { label: "Rooms Cleaned", value: daily.reduce((total, record) => total + record.cleaned, 0), format: "number" },
-          { label: "Average Occupancy", value: occupancyRates.length ? occupancyRates.reduce((sum, value) => sum + value, 0) / occupancyRates.length : 0, format: "percent" },
+          { label: "Rooms Cleaned", value: counted.reduce((total, record) => total + record.cleaned, 0), format: "number" },
+          { label: "Average Occupancy", value: rentableNights ? (occupiedNights / rentableNights) * 100 : 0, format: "percent" },
           { label: "Peak Occupied", value: daily.length ? Math.max(...daily.map((record) => record.occupied)) : 0, format: "number" },
           { label: "Total Inventory", value: totalRooms, format: "number" },
         ],
@@ -86,11 +91,12 @@ async function routeGET(request: Request) {
           { key: "arrival", label: "Scheduled Arrivals", format: "number", align: "right" },
           { key: "departures", label: "Departures", format: "number", align: "right" },
           { key: "cleaned", label: "Rooms Cleaned", format: "number", align: "right" },
+          { key: "rentable", label: "Rentable Rooms", format: "number", align: "right" },
           { key: "available", label: "Available to Sell", format: "number", align: "right" },
           { key: "occupancyRate", label: "Occupancy (Rentable)", format: "percent", align: "right" },
         ],
         rows,
-        note: "Industry rules (USALI / STR): Occupied = paid overnight rooms in house (checked in or checked out, room rent above $0); occupancy = occupied ÷ rentable rooms. Day use, comp rooms and charged no-shows are shown on their own and are not occupied rooms. Bookings that have not arrived are not counted. Available to Sell subtracts every booked room, arrived or not. A guest who checked out early is not counted on the nights after.",
+        note: "Industry rules (USALI / STR): Occupied = paid overnight rooms in house (checked in or checked out, room rent above $0); occupancy = occupied ÷ rentable rooms that night (rooms out of order that night are not rentable), and Average Occupancy = all occupied nights ÷ all rentable nights. Nights before the motel started on InnSeva are left out. Rooms Cleaned = housekeeping tasks marked done that day, by anyone; Housekeeper Productivity counts only rooms done on days the housekeeper clocked in. Day use, comp rooms and charged no-shows are shown on their own and are not occupied rooms. Bookings that have not arrived are not counted. Available to Sell subtracts every booked room, arrived or not. A guest who checked out early is not counted on the nights after.",
       },
     });
   } catch (error) {

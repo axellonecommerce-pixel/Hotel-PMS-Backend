@@ -174,7 +174,7 @@ export type OtaCommissionRow = {
   reservationId: string; confirmationNumber: string; guestName: string; source: string; otaPaymentStatus: string | null;
   reservationStatus: string; arrivalDate: string; departureDate: string; roomRentCents: number; taxCents: number;
   grossCents: number; commissionPercent: number; commissionCents: number; netCents: number; deducted: boolean;
-  paidCents: number; outstandingCents: number; settlement: "Deducted by OTA" | "Paid" | "Payable" | "None";
+  paidCents: number; outstandingCents: number; settlement: "Deducted by OTA" | "Paid" | "Payable" | "None" | "Net rate";
   paidOn: string | null; paymentMethod: string | null;
 };
 
@@ -189,7 +189,9 @@ export async function listOtaCommissions(sql: Sql, propertyId: string, startDate
       r.arrival_date::text as "arrivalDate",r.departure_date::text as "departureDate",
       coalesce(rent.rent,0)::int as "roomRentCents",coalesce(rent.tax,0)::int as "taxCents",
       coalesce(bs.commission_basis_points,0)/100.0 as "commissionPercent",
-      coalesce((select sum(le.debit_cents-le.credit_cents) from ledger_entries le where le.property_id=r.property_id and le.resource_type='ota-commission' and le.resource_id=r.id and le.account='OTA Commission Expense'),0)::int as "commissionCents",
+      coalesce((select sum(le.debit_cents-le.credit_cents) from ledger_entries le where le.property_id=r.property_id and le.resource_type='ota-commission' and le.resource_id=r.id and le.account='OTA Commission Expense'
+        -- Up to the report's last date, like the Trial Balance.
+        and (${endDate ?? null}::date is null or le.business_date<=${endDate ?? null}::date)),0)::int as "commissionCents",
       coalesce((select sum(le.debit_cents) from ledger_entries le where le.property_id=r.property_id and le.resource_type='ota-commission-paid' and le.resource_id=r.id and le.account='Commission Payable'),0)::int as "paidCents",
       e.expense_date::text as "paidOn",e.payment_method as "paymentMethod"
     from reservations r
@@ -214,12 +216,14 @@ export async function listOtaCommissions(sql: Sql, propertyId: string, startDate
     const outstandingCents = deducted ? 0 : Math.max(0, record.commissionCents - record.paidCents);
     return {
       ...record,
-      commissionPercent: Number(record.commissionPercent),
+      // An OTA-collected amount with no commission is a net rate (Settings ›
+      // OTA commission rules): show 0%, not the source's usual rate.
+      commissionPercent: deducted && record.commissionCents <= 0 ? 0 : Number(record.commissionPercent),
       grossCents,
       netCents: grossCents - record.commissionCents,
       deducted,
       outstandingCents,
-      settlement: record.commissionCents <= 0 ? "None" : deducted ? "Deducted by OTA" : outstandingCents > 0 ? "Payable" : "Paid",
+      settlement: record.commissionCents <= 0 ? (deducted && grossCents > 0 ? "Net rate" : "None") : deducted ? "Deducted by OTA" : outstandingCents > 0 ? "Payable" : "Paid",
       paidOn: deducted || record.paidCents > 0 ? record.paidOn : null,
       paymentMethod: deducted || record.paidCents > 0 ? record.paymentMethod : null,
     };

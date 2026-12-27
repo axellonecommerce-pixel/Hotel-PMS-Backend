@@ -6,6 +6,7 @@ import { postDueRecurringExpenses } from "@/server/expenses/recurring";
 import { autoDepositCards } from "@/server/finance/card-settlements";
 import { settleStaleTerminalPayments, syncPayouts } from "@/server/terminal/terminal-service";
 import { setRequestActor, withRequestContext } from "@/server/db/request-context";
+import { addManualPayReminders } from "@/server/payroll/pay-reminders";
 
 function authorized(request: Request) {
   const expected = process.env.CRON_SECRET; const supplied = request.headers.get("authorization")?.replace(/^Bearer /, "");
@@ -94,6 +95,8 @@ async function routePOST(request: Request) {
       `;
       if (inserted.length) payReminders += 1;
     }
+    // Staff on "Manual / no schedule" have no pay dates: a weekly reminder while hours wait.
+    payReminders += await addManualPayReminders(sql);
     return Response.json({ idPhotosDeleted: photos.length, invoiceReminders: reminders.length, recurringExpensesPosted, cardDeposits, payReminders });
   }
   // Demo database: nothing is deleted on a schedule either.

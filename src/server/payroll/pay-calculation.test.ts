@@ -1,6 +1,6 @@
 import { describe, expect, it } from "bun:test";
 
-import { grossPayCents, payForPeriod, salaryForPeriod, splitWorkedMinutes, stateCode, workweekBounds } from "./pay-calculation";
+import { grossPayCents, payForPeriod, roomPay, salaryForPeriod, splitWorkedMinutes, stateCode, workweekBounds } from "./pay-calculation";
 
 const nineHourDays = (dates: string[]) => dates.map((date) => ({ date, minutes: 9 * 60 }));
 
@@ -60,5 +60,21 @@ describe("workweek start day", () => {
     const days = ["2026-10-23", "2026-10-24", "2026-10-25", "2026-10-26"].map((date) => ({ date, minutes: 11 * 60 }));
     expect(splitWorkedMinutes(days, "2026-10-23", "2026-10-29", "Texas", 5).overtimeMinutes).toBe(240);
     expect(splitWorkedMinutes(days, "2026-10-23", "2026-10-29", "Texas").overtimeMinutes).toBe(0);
+  });
+});
+
+describe("roomPay", () => {
+  it("rooms × rate on top of hourly pay", () => {
+    expect(roomPay({ regularMinutes: 480, overtimeMinutes: 0, doubleTimeMinutes: 0 }, 12, 300)).toEqual({ roomCents: 3600, overtimeCents: 0 });
+  });
+  it("overtime hours earn extra on room pay", () => {
+    // 10 hours, 2 of them overtime: $36 over 10 h is $3.60/h; half of it on 2 h is $3.60.
+    expect(roomPay({ regularMinutes: 480, overtimeMinutes: 120, doubleTimeMinutes: 0 }, 12, 300)).toEqual({ roomCents: 3600, overtimeCents: 360 });
+    // Double time adds all of the hourly share: 1 h of 13 → $36 × 1/13 + OT 3 h × 0.5 × $36/13.
+    expect(roomPay({ regularMinutes: 480, overtimeMinutes: 240, doubleTimeMinutes: 60 }, 12, 300)).toEqual({ roomCents: 3600, overtimeCents: Math.round((3600 * (240 * 0.5 + 60)) / 780) });
+  });
+  it("no rate or no rooms: nothing", () => {
+    expect(roomPay({ regularMinutes: 480, overtimeMinutes: 60, doubleTimeMinutes: 0 }, 12, 0)).toEqual({ roomCents: 0, overtimeCents: 0 });
+    expect(roomPay({ regularMinutes: 480, overtimeMinutes: 60, doubleTimeMinutes: 0 }, 0, 300)).toEqual({ roomCents: 0, overtimeCents: 0 });
   });
 });

@@ -110,3 +110,15 @@ export function salaryForPeriod(salaryCents: number, periodStart: string, period
   const periodDays = dayNumber(periodEnd) - dayNumber(periodStart) + 1;
   return Math.round(salaryCents * (dayNumber(periodEnd) - dayNumber(startDate) + 1) / periodDays);
 }
+
+/**
+ * Pay per room cleaned, on top of hourly pay. It counts toward her regular
+ * rate (FLSA and California), so overtime hours earn extra on it: half its
+ * hourly share for time and a half, all of it for double time.
+ */
+export function roomPay(split: PaySplit, rooms: number, roomRateCents: number) {
+  const roomCents = Math.max(0, Math.round(rooms || 0)) * Math.max(0, Math.round(roomRateCents || 0));
+  const minutes = split.regularMinutes + split.overtimeMinutes + split.doubleTimeMinutes;
+  if (!roomCents || !minutes) return { roomCents, overtimeCents: 0 };
+  return { roomCents, overtimeCents: Math.round((roomCents * (split.overtimeMinutes * 0.5 + split.doubleTimeMinutes)) / minutes) };
+}

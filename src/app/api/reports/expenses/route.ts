@@ -3,6 +3,7 @@ import { z } from "zod";
 import { propertyAccessResponse, requirePropertySession } from "@/server/auth/property-session";
 import { hasProductionDatabase, productionSql } from "@/server/db/production";
 import { withRequestContext } from "@/server/db/request-context";
+import { ledgerOnlyExpenses } from "@/server/finance/ledger-expenses";
 import { paidWagesAsExpenses } from "@/server/finance/paid-wages";
 
 const querySchema = z.object({
@@ -25,7 +26,9 @@ async function routeGET(request: Request) {
     `;
     // Wages paid through Payroll count as an expense on the day they were paid.
     const wages = await paidWagesAsExpenses(productionSql(), session.propertyId, { start: input.data.startDate, end: input.data.endDate });
-    const records = [...entered, ...wages].sort((left, right) => right.date.localeCompare(left.date));
+    // Paid outs, OTA commission and fees have no expense record of their own.
+    const ledgerOnly = await ledgerOnlyExpenses(productionSql(), session.propertyId, { start: input.data.startDate, end: input.data.endDate });
+    const records = [...entered, ...wages, ...ledgerOnly].sort((left, right) => right.date.localeCompare(left.date));
     const total = records.reduce((sum, record) => sum + record.amountCents, 0);
     const largest = records.reduce((current, record) => !current || record.amountCents > current.amountCents ? record : current, null as typeof records[number] | null);
     return Response.json({ report: {
@@ -43,7 +46,7 @@ async function routeGET(request: Request) {
         { key: "amount", label: "Amount", format: "money", align: "right" },
       ],
       rows: records.map((record) => ({ id: record.id, date: record.date, category: record.category, vendor: record.vendor, description: record.description, amount: record.amountCents })),
-      note: "Expenses entered in the selected date range, plus wages paid through Payroll (on the day they were paid).",
+      note: "Expenses entered in the selected date range, wages paid through Payroll (on the day they were paid), and from the ledger: drawer paid outs (other than wages and advances), OTA commission and any fees. The total matches the Trial Balance expense accounts.",
     } });
   } catch (error) { return propertyAccessResponse(error); }
 }

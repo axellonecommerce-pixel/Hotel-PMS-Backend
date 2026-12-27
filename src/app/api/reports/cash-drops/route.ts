@@ -66,6 +66,22 @@ async function routeGET(request: Request) {
         paidOuts,
       };
     }));
+    // A drawer shift left open more than a day is not counted here yet and
+    // its cash is unchecked: warn, so someone runs End Shift and counts it.
+    const [openShift] = await sql<Array<{ openedAt: string; openedOn: string; hours: number; employee: string }>>`
+      select to_char(cs.opened_at at time zone 'UTC','YYYY-MM-DD"T"HH24:MI:SS.US"Z"') as "openedAt",
+        to_char(cs.opened_at at time zone coalesce(p.timezone,'UTC'),'Mon FMDD, YYYY') as "openedOn",
+        extract(epoch from now()-cs.opened_at)/3600 as hours, e.name as employee
+      from cash_shifts cs join properties p on p.id=cs.property_id join employees e on e.id=cs.employee_id
+      where cs.property_id=${session.propertyId}::uuid and cs.status like 'open:%' and cs.closed_at is null
+      order by cs.opened_at limit 1
+    `;
+    const longOpen = openShift && Number(openShift.hours) > 24 ? openShift : null;
+    const openActivity = longOpen ? await cashActivityBetween(sql, session.propertyId, longOpen.openedAt, null) : null;
+    const openCashIn = openActivity ? openActivity.paymentCents - openActivity.refundCents + openActivity.depositCents : 0;
+    const warning = longOpen
+      ? `Warning: a drawer shift (${longOpen.employee}) has been open since ${longOpen.openedOn}, ${Math.floor(Number(longOpen.hours) / 24)} days, with $${(openCashIn / 100).toFixed(2)} cash taken in so far and not counted. Run End Shift to count the drawer; until then it is not in this report. `
+      : "";
     type Field = "cashInCents" | "paidOutCents" | "expectedCents" | "countedCents" | "droppedCents";
     const total = (field: Field) => records.reduce((sum, record) => sum + record[field], 0);
     return Response.json({
@@ -77,6 +93,7 @@ async function routeGET(request: Request) {
           { label: "Counted", value: total("countedCents"), format: "money" },
           { label: "Difference", value: records.reduce((sum, record) => sum + record.countedCents - record.expectedCents, 0), format: "money" },
           { label: "Dropped", value: total("droppedCents"), format: "money" },
+          ...(longOpen ? [{ label: "Open Shift Cash In (not counted)", value: openCashIn, format: "money" }] : []),
         ],
         columns: [
           { key: "date", label: "Date", format: "date" },
@@ -109,7 +126,7 @@ async function routeGET(request: Request) {
           dropped: record.droppedCents,
           note: record.note ?? "—",
         })),
-        note: "Each closed shift: Opening + Cash In (cash payments, less cash refunds, plus cash deposits) − Paid Out = Expected. Paid Out To lists every payout from the drawer during the shift.",
+        note: warning + "Each closed shift: Opening + Cash In (cash payments, less cash refunds, plus cash deposits) − Paid Out = Expected. Paid Out To lists every payout from the drawer during the shift.",
       },
     });
   } catch (error) {

@@ -84,7 +84,7 @@ async function routeGET(request: Request) {
         { key: "costPerRoom", label: "Cost / Room", format: "money", align: "right" },
       ],
       rows,
-      note: "One row per day for each housekeeper, with the total at the bottom. Productivity uses completed housekeeping assignments matched to completed time entries on the same day.",
+      note: "One row per day for each housekeeper, with the total at the bottom. Productivity uses completed housekeeping assignments matched to completed time entries on the same day, so Rooms Cleaned here counts only rooms done on days the housekeeper clocked in; the Occupancy report counts every housekeeping task marked done, by anyone.",
     } });
   } catch (error) { return propertyAccessResponse(error); }
 }

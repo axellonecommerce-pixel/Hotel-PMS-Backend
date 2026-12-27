@@ -81,7 +81,7 @@ async function routeGET(request: Request) {
         paidOn: row.paidOn ?? "",
         paymentMethod: row.paymentMethod ?? "—",
       })),
-      note: `${input.data.source ? `Reservation source: ${input.data.source}. ` : ""}By source: ${[...bySource.entries()].map(([source, value]) => `${source} ${value.count} reservation${value.count === 1 ? "" : "s"}, $${(value.commission / 100).toFixed(2)} commission`).join(" · ") || "no OTA reservations"}. Commission is calculated on room rent before tax; Paid Online and Virtual Card Pending commissions are deducted by the OTA.`,
+      note: `${input.data.source ? `Reservation source: ${input.data.source}. ` : ""}By source: ${[...bySource.entries()].map(([source, value]) => `${source} ${value.count} reservation${value.count === 1 ? "" : "s"}, $${(value.commission / 100).toFixed(2)} commission`).join(" · ") || "no OTA reservations"}. Commission is calculated on room rent before tax and counted up to the last date, like the Trial Balance. Paid Online and Virtual Card Pending bookings are collected by the OTA: when your OTA commission rule says their amounts are already net (the default, in Settings), they show "Net rate" with no commission; otherwise the OTA deducts the commission before paying you.`,
     } });
   } catch (error) {
     return propertyAccessResponse(error);

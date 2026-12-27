@@ -103,3 +103,31 @@ export function bookedOvernightRoomsSql(sql: Sql, propertyId: string) {
       and ${leftEarlyAfter(sql, propertyId)}
   ), 0)::int`;
 }
+
+/**
+ * Rentable rooms on the night: the denominator of occupancy and RevPAR.
+ * - Before the motel started on InnSeva (its first business day, or its first
+ *   room rent if stays were brought in from before) there is nothing to
+ *   measure, so it is 0 and those nights are left out of the average.
+ * - From the open business day on, rooms marked rentable now.
+ * - Before that, active rooms not taken out of service that night by a
+ *   maintenance order (the room's history), so a room out of order today
+ *   does not lower past occupancy.
+ * Pass a room type to count only its rooms.
+ */
+export function rentableRoomsSql(sql: Sql, propertyId: string, roomTypeId?: ReturnType<Sql>) {
+  const ofType = roomTypeId ? sql`and ro.room_type_id = ${roomTypeId}` : sql``;
+  return sql`(case
+    when day::date < coalesce(least(
+      (select min(bd.business_date) from business_days bd where bd.property_id = ${propertyId}::uuid),
+      (select min(c.service_date) from charges c where c.property_id = ${propertyId}::uuid and c.type = 'Room Rent' and c.status = 'posted')
+    ), day::date) then 0
+    when day::date >= coalesce((select bd.business_date from business_days bd where bd.property_id = ${propertyId}::uuid and bd.status = 'open' order by bd.business_date limit 1), current_date)
+      then (select count(*) from rooms ro where ro.property_id = ${propertyId}::uuid and ro.active and ro.service_status = 'rentable' ${ofType})
+    else (select count(*) from rooms ro where ro.property_id = ${propertyId}::uuid and ro.active ${ofType}
+      and not exists (select 1 from maintenance_orders mo where mo.room_id = ro.id and mo.rentable = false and mo.status <> 'cancelled'
+        and (mo.created_at at time zone coalesce((select timezone from properties where id = ${propertyId}::uuid), 'UTC'))::date <= day::date
+        and (coalesce(mo.returned_to_service_at, mo.completed_at) is null
+          or (coalesce(mo.returned_to_service_at, mo.completed_at) at time zone coalesce((select timezone from properties where id = ${propertyId}::uuid), 'UTC'))::date > day::date)))
+  end)::int`;
+}
