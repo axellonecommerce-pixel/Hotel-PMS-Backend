@@ -16,7 +16,7 @@ import { saveSettingsRoomType } from "@/server/rates/settings-room-types";
 type ConfiguredRoomType = { id?: string; name?: string; shortLabel?: string; maxOccupancy?: number; baseRateCents?: number; active?: boolean; sortOrder?: number };
 type ConfiguredRoom = { number?: string; roomTypeId?: string; floor?: number; buildingId?: string; housekeepingStatus?: string; serviceStatus?: string; smokingAllowed?: boolean; mapColumn?: number; mapRow?: number; mapWidth?: number; mapHeight?: number };
 type ConfiguredEmployee = { name?: string; role?: string; hourlyRateCents?: number; status?: string; payType?: string; salaryCents?: number };
-type ConfiguredPromotion = { id?: string; name?: string; discountType?: "Percentage" | "Fixed Amount"; discountValue?: number; roomTypeIds?: string[]; startDate?: string; endDate?: string; active?: boolean };
+type ConfiguredPromotion = { id?: string; name?: string; discountType?: "Percentage" | "Fixed Amount"; discountValue?: number; roomTypeIds?: string[]; startDate?: string; endDate?: string; active?: boolean; minNights?: number };
 type ConfiguredBookingChannel = { name?: string; type?: "Direct" | "OTA" | "Company"; commissionPercent?: number; active?: boolean };
 
 type LiveRoomState = { number: string; cleanlinessStatus: string; serviceStatus: string };
@@ -140,6 +140,7 @@ async function synchronizeConfiguredInventory(tx: TransactionSql, propertyId: st
     const discountValue = discountType === "fixed"
       ? Math.max(0, Math.round((configured.discountValue ?? 0) * 100))
       : Math.max(0, Math.round((configured.discountValue ?? 0) * 100));
+    const minNights = Math.max(0, Math.min(365, Math.floor(Number(configured.minNights) || 0)));
     let promotionId: string | undefined;
     if (configured.id && /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(configured.id)) {
       const [existing] = await tx<Array<{ id: string }>>`select id from promotions where id=${configured.id}::uuid and property_id=${propertyId}::uuid for update`;
@@ -153,9 +154,9 @@ async function synchronizeConfiguredInventory(tx: TransactionSql, propertyId: st
       promotionId = existing?.id;
     }
     if (promotionId) {
-      await tx`update promotions set name=${configured.name.trim()},discount_type=${discountType},discount_value=${discountValue},starts_on=${configured.startDate}::date,ends_on=${configured.endDate}::date,active=${configured.active !== false} where id=${promotionId}::uuid and property_id=${propertyId}::uuid`;
+      await tx`update promotions set name=${configured.name.trim()},discount_type=${discountType},discount_value=${discountValue},starts_on=${configured.startDate}::date,ends_on=${configured.endDate}::date,active=${configured.active !== false},min_nights=${minNights} where id=${promotionId}::uuid and property_id=${propertyId}::uuid`;
     } else {
-      const [created] = await tx<Array<{ id: string }>>`insert into promotions (property_id,name,discount_type,discount_value,starts_on,ends_on,active) values (${propertyId}::uuid,${configured.name.trim()},${discountType},${discountValue},${configured.startDate}::date,${configured.endDate}::date,${configured.active !== false}) returning id`;
+      const [created] = await tx<Array<{ id: string }>>`insert into promotions (property_id,name,discount_type,discount_value,starts_on,ends_on,active,min_nights) values (${propertyId}::uuid,${configured.name.trim()},${discountType},${discountValue},${configured.startDate}::date,${configured.endDate}::date,${configured.active !== false},${minNights}) returning id`;
       promotionId = created.id;
     }
     configured.id = promotionId;

@@ -25,6 +25,13 @@ async function routeGET(request: Request, context: { params: Promise<{ reservati
       where r.id=${reservationId}::uuid and r.property_id=${session.propertyId}::uuid
     `;
     if (!reservation) return Response.json({ error: "Reservation not found." }, { status: 404 });
+    // 8.3: each room-night's rate before promotions, so the Stay Dates
+    // screen can show the full rate when a stay gets too short for one.
+    const roomNights = await sql<Array<{ reservationRoomId: string; date: string; baseCents: number }>>`
+      select nr.reservation_room_id as "reservationRoomId",nr.stay_date::text as date,nr.base_rate_cents as "baseCents"
+      from nightly_rates nr join reservation_rooms rr on rr.id=nr.reservation_room_id
+      where rr.reservation_id=${reservationId}::uuid and rr.property_id=${session.propertyId}::uuid
+    `;
     const [nights, promotions, commission, extras] = await Promise.all([
       sql<Array<{ date: string; rooms: number; baseCents: number; discountCents: number; finalCents: number; baseRates: number[]; finalRates: number[] }>>`
         select nr.stay_date::text as date,count(*)::int as rooms,sum(nr.base_rate_cents)::int as "baseCents",sum(nr.discount_cents)::int as "discountCents",
@@ -33,8 +40,8 @@ async function routeGET(request: Request, context: { params: Promise<{ reservati
         where rr.reservation_id=${reservationId}::uuid and rr.property_id=${session.propertyId}::uuid
         group by 1 order by 1
       `,
-      sql<Array<{ name: string; discountType: string; discountValue: number }>>`
-        select p.name,p.discount_type as "discountType",p.discount_value as "discountValue"
+      sql<Array<{ name: string; discountType: string; discountValue: number; minNights: number }>>`
+        select p.name,p.discount_type as "discountType",p.discount_value as "discountValue",p.min_nights as "minNights"
         from reservation_promotions rp join promotions p on p.id=rp.promotion_id
         where rp.reservation_id=${reservationId}::uuid and rp.property_id=${session.propertyId}::uuid
         order by rp.applied_order
@@ -86,12 +93,13 @@ async function routeGET(request: Request, context: { params: Promise<{ reservati
     const extraCents = extras.reduce((total, extra) => total + extra.cents, 0);
     const extraTaxCents = extras.reduce((total, extra) => total + extra.taxCents, 0);
     return Response.json({
+      roomNights,
       source: reservation.source,
       otaPaymentStatus: reservation.otaPaymentStatus,
       commissionPercent,
       taxPercent: reservation.taxExempt ? 0 : reservation.taxBasisPoints / 100,
       rateCents: sum("rateCents"),
-      promotions: promotions.map((promotion, index) => ({ name: promotion.name, label: promotion.discountType === "fixed" ? `$${(promotion.discountValue / 100).toFixed(2)} off` : `${promotion.discountValue / 100}% off`, cents: -promotionCents[index] })),
+      promotions: promotions.map((promotion, index) => ({ name: promotion.name, label: promotion.discountType === "fixed" ? `$${(promotion.discountValue / 100).toFixed(2)} off` : `${promotion.discountValue / 100}% off`, discountType: promotion.discountType, discountValue: promotion.discountValue, minNights: promotion.minNights, cents: -promotionCents[index] })),
       promotionCents: -totalDiscount,
       roomCents: sum("roomCents"),
       taxCents: sum("taxCents"),

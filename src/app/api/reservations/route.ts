@@ -395,6 +395,7 @@ async function validatedPromotions(
       from promotions p
       where p.id=${promotionId}::uuid and p.property_id=${propertyId}::uuid and p.active=true
         and p.starts_on <= ${checkInDate}::date and p.ends_on >= ${checkoutDate}::date
+        and (${checkoutDate}::date - ${checkInDate}::date) >= p.min_nights
         and (
           not exists (select 1 from promotion_room_types prt where prt.property_id=${propertyId}::uuid and prt.promotion_id=p.id)
           or exists (select 1 from promotion_room_types prt where prt.property_id=${propertyId}::uuid and prt.promotion_id=p.id and prt.room_type_id=${roomTypeId}::uuid)
@@ -1086,7 +1087,7 @@ async function updateProductionReservation(
         return row.cents;
       };
       const datesChanged = nextArrival !== current.arrivalDate || nextDeparture !== current.departureDate;
-      const rateEdits = changes.nightlyRates ?? [];
+      const rateEdits = [...(changes.nightlyRates ?? [])];
       if (nextArrival !== current.arrivalDate) {
         if (current.status !== "reserved") throw new ReservationRequestError("The check-in date can only change before the guest checks in.", 409);
         const [openDay] = await tx<Array<{ date: string }>>`select business_date::text as date from business_days where property_id=${session.propertyId}::uuid and status='open' order by business_date limit 1`;
@@ -1155,6 +1156,42 @@ async function updateProductionReservation(
           `;
           if (clash) throw new ReservationRequestError(`Room ${clash.number} is booked or blocked on the new dates. Move the guest to a free room first.`, 409);
         }
+        // 8.3: a stay cut below a long-stay promotion's minimum nights loses
+        // that promotion. Its nights go back to the base rate (less any other
+        // promotion still on the stay) unless staff typed a rate for them.
+        const repricedNights: Array<{ reservationRoomId: string; stayDate: string; baseCents: number; finalCents: number }> = [];
+        let lostPromotions: string[] = [];
+        if (datesChanged) {
+          const stayLength = Math.round((Date.parse(`${nextDeparture}T00:00:00Z`) - Date.parse(`${nextArrival}T00:00:00Z`)) / 86_400_000);
+          const attached = await tx<Array<{ promotionId: string; name: string; discountType: string; discountValue: number; minNights: number }>>`
+            select rp.promotion_id as "promotionId",p.name,p.discount_type as "discountType",p.discount_value as "discountValue",p.min_nights as "minNights"
+            from reservation_promotions rp join promotions p on p.id=rp.promotion_id
+            where rp.reservation_id=${id}::uuid and rp.property_id=${session.propertyId}::uuid
+            order by rp.applied_order
+          `;
+          const lost = attached.filter((promotion) => promotion.minNights > stayLength);
+          if (lost.length) {
+            lostPromotions = lost.map((promotion) => `${promotion.name} (${promotion.minNights}+ nights)`);
+            const keptPromotions: Promotion[] = attached.filter((promotion) => !lost.includes(promotion)).map((promotion) =>
+              promotion.discountType === "fixed" ? { type: "fixed", valueCents: promotion.discountValue } : { type: "percentage", valueBasisPoints: promotion.discountValue });
+            const rates = await tx<Array<{ reservationRoomId: string; stayDate: string; baseCents: number; finalCents: number }>>`
+              select reservation_room_id as "reservationRoomId",stay_date::text as "stayDate",base_rate_cents as "baseCents",final_rate_cents as "finalCents"
+              from nightly_rates
+              where reservation_room_id in (select id from reservation_rooms where reservation_id=${id}::uuid)
+                and stay_date >= ${firstNight}::date and stay_date < ${endNight}::date
+            `;
+            for (const rate of rates) {
+              const finalCents = applyStackedPromotions(rate.baseCents, keptPromotions);
+              const typed = rateEdits.find((edit) => edit.reservationRoomId === rate.reservationRoomId && edit.stayDate === rate.stayDate);
+              // A rate the screen already repriced, or one staff typed, stands.
+              if (typed && typed.amountCents !== rate.finalCents) continue;
+              if (typed) typed.amountCents = finalCents;
+              else rateEdits.push({ reservationRoomId: rate.reservationRoomId, stayDate: rate.stayDate, amountCents: finalCents });
+              repricedNights.push({ ...rate, finalCents });
+            }
+            await tx`delete from reservation_promotions where reservation_id=${id}::uuid and property_id=${session.propertyId}::uuid and promotion_id in ${tx(lost.map((promotion) => promotion.promotionId))}`;
+          }
+        }
         const taxFor = (amountCents: number) => current.taxExempt ? 0 : calculateTaxCents(amountCents, current.taxRateBasisPoints / 10_000);
         for (const roomRow of roomRows) {
           const roomCharges = kept.filter((charge) => charge.reservationRoomId === roomRow.id);
@@ -1210,6 +1247,13 @@ async function updateProductionReservation(
             }
           }
         }
+        // Keep the base rate and the remaining discount on repriced nights, so
+        // the promotions report and the price breakdown stay right.
+        for (const night of repricedNights) {
+          await tx`update nightly_rates set base_rate_cents=${night.baseCents},discount_cents=${night.baseCents - night.finalCents},final_rate_cents=${night.finalCents}
+            where reservation_room_id=${night.reservationRoomId}::uuid and stay_date=${night.stayDate}::date and final_rate_cents=${night.finalCents}`;
+        }
+        if (lostPromotions.length) await logReservationActivity(tx, session, id, "Rate", `Promotion removed: ${lostPromotions.join(", ")} · the stay is now shorter than its minimum, so ${repricedNights.length} night(s) went back to the full rate`);
         if (rateEdits.length) {
           const rentAfter = await postedRentCents();
           if (!datesChanged && rentAfter !== (posted.reduce((sum, charge) => sum + charge.amountCents, 0))) await logReservationActivity(tx, session, id, "Rate", `Room rent changed ${money(posted.reduce((sum, charge) => sum + charge.amountCents, 0))} → ${money(rentAfter)}`);

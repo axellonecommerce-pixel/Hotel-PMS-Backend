@@ -232,6 +232,11 @@ export const settingsKeySections: Record<string, string> = {
   emailImport: "Online Bookings",
   paymentTypes: "Payment Types",
   chargeTypes: "Charge Types",
+  // 7.1–7.3: standard prices and which types are the pet / early / late fees.
+  chargePrices: "Charge Types",
+  feeChargeTypes: "Charge Types",
+  // 8.2: optional no-show fee posted by Night Audit (direct bookings).
+  noShowFee: "Charge Types",
   expenseCategories: "Expense & Revenue Categories",
   expenseCategoryGroups: "Expense & Revenue Categories",
   miscRevenueCategories: "Expense & Revenue Categories",

@@ -13,7 +13,7 @@ type ReleasedNightlyRate = { reservationRoomId: string; stayDate: string; baseRa
 
 function addNightAuditNoShowMetadata(
   notes: string | null,
-  event: { roomRentCharges: ReleasedCharge[]; nightlyRates: ReleasedNightlyRate[]; commissionCents: number; at: string },
+  event: { roomRentCharges: ReleasedCharge[]; nightlyRates: ReleasedNightlyRate[]; commissionCents: number; at: string; feeCents?: number; feeChargeId?: string },
 ) {
   try {
     const parsed = notes ? JSON.parse(notes) as unknown : {};
@@ -31,91 +31,158 @@ function addNightAuditNoShowMetadata(
  * original room-rent charges for audit, remove them from the active folio,
  * and post the matching reversal before the business day is closed.
  */
-async function releaseUnarrivedReservations(tx: Tx, propertyId: string, businessDate: string) {
-  const reservations = await tx<Array<{ id: string; notes: string | null }>>`
-    select id,notes from reservations
-    where property_id=${propertyId}::uuid and status='reserved'
-      -- Earlier arrivals too: a booking dated before a day that was already
-      -- closed (or reinstated and still not checked in) is released now
-      -- instead of staying Reserved forever.
-      and arrival_date<=${businessDate}::date
-    for update
+/**
+ * 8.2: the motel's optional no-show fee. Off unless Settings turns it on;
+ * "firstNight" is the first night's room rent before tax.
+ */
+export type NoShowFeePolicy = { mode: "off" | "firstNight" | "fixed"; amountCents: number };
+export function noShowFeePolicy(value: unknown): NoShowFeePolicy {
+  const raw = value && typeof value === "object" ? value as { mode?: unknown; amountCents?: unknown } : {};
+  const mode = raw.mode === "firstNight" || raw.mode === "fixed" ? raw.mode : "off";
+  const amountCents = Math.max(0, Math.round(Number(raw.amountCents) || 0));
+  return mode === "fixed" && amountCents === 0 ? { mode: "off", amountCents: 0 } : { mode, amountCents };
+}
+
+/** The fee for one no-show: nothing for OTA bookings (the OTA charges its own guest). */
+export function noShowFeeCents(policy: NoShowFeePolicy, input: { isOta: boolean; firstNightCents: number }) {
+  if (policy.mode === "off" || input.isOta) return 0;
+  return policy.mode === "fixed" ? policy.amountCents : Math.max(0, input.firstNightCents);
+}
+
+export async function releaseUnarrivedReservations(tx: Tx, propertyId: string, businessDate: string) {
+  const [settingsRow] = await tx<Array<{ policy: unknown }>>`
+    select (case when jsonb_typeof(value)='object' then value else (value#>>'{}')::jsonb end)->'noShowFee' as policy
+    from property_settings where property_id=${propertyId}::uuid and key='application_settings'
+  `;
+  const policy = noShowFeePolicy(settingsRow?.policy);
+  const fees: Array<{ confirmationNumber: string; cents: number }> = [];
+  const reservations = await tx<Array<{ id: string; notes: string | null; confirmationNumber: string; sourceType: string | null }>>`
+    select r.id,r.notes,r.confirmation_number as "confirmationNumber",bs.type as "sourceType"
+    from reservations r left join booking_sources bs on bs.id=r.booking_source_id
+    where r.property_id=${propertyId}::uuid and r.status='reserved'
+      and r.arrival_date<=${businessDate}::date
+    for update of r
   `;
   for (const reservation of reservations) {
-    const rooms = await tx<Array<{ id: string }>>`
-      select id from reservation_rooms
-      where reservation_id=${reservation.id}::uuid and property_id=${propertyId}::uuid
-      for update
-    `;
-    const roomRentCharges = await tx<Array<{ id: string; serviceDate: string; amountCents: number; taxCents: number }>>`
-      select c.id,c.service_date::text as "serviceDate",c.amount_cents as "amountCents",
-        coalesce(ct.amount_cents,0)::int as "taxCents"
-      from charges c
-      join folios f on f.id=c.folio_id
-      left join charge_taxes ct on ct.charge_id=c.id
-      where f.reservation_id=${reservation.id}::uuid and c.property_id=${propertyId}::uuid
-        and c.type='Room Rent' and c.status='posted'
-      for update of c
-    `;
-    const nightlyRates = rooms.length ? await tx<ReleasedNightlyRate[]>`
-      select reservation_room_id as "reservationRoomId",stay_date::text as "stayDate",
-        base_rate_cents as "baseRateCents",discount_cents as "discountCents",final_rate_cents as "finalRateCents"
-      from nightly_rates
-      where property_id=${propertyId}::uuid and reservation_room_id in ${tx(rooms.map((room) => room.id))}
-      for update
-    ` : [];
-    if (roomRentCharges.length) {
-      await tx`
-        update charges set status='voided',updated_at=now()
-        where id in ${tx(roomRentCharges.map((charge) => charge.id))}
-          and property_id=${propertyId}::uuid
-      `;
-    }
-    for (const charge of roomRentCharges) {
-      if (charge.amountCents > 0) await postProductionLedger(tx, {
-        propertyId,
-        businessDate: reversalBusinessDate(businessDate, charge.serviceDate),
-        resourceType: "night-audit-no-show",
-        resourceId: reservation.id,
-        description: `Night-audit no-show room-rent reversal · ${charge.serviceDate}`,
-        debitAccount: "Room Revenue",
-        creditAccount: "Guest Receivable",
-        amountCents: charge.amountCents,
-      });
-      if (charge.taxCents > 0) await postProductionLedger(tx, {
-        propertyId,
-        businessDate: reversalBusinessDate(businessDate, charge.serviceDate),
-        resourceType: "night-audit-no-show-tax",
-        resourceId: reservation.id,
-        description: `Night-audit no-show room-tax reversal · ${charge.serviceDate}`,
-        debitAccount: "Tax Payable",
-        creditAccount: "Guest Receivable",
-        amountCents: charge.taxCents,
-      });
-    }
-    // Same as a manual No Show: an unpaid OTA commission (and the OTA's
-    // settlement on the folio) is reversed; reinstatement restores it.
-    const commission = await readReservationCommission(tx, propertyId, reservation.id);
-    const commissionCents = commission.deducted || commission.paidCents === 0 ? commission.commissionCents : 0;
-    if (commissionCents > 0) {
-      await setReservationCommission(tx, { propertyId, reservationId: reservation.id, targetCents: 0, businessDate, reason: "Night-audit no-show commission reversal" });
-    }
-    if (rooms.length) await tx`
-      delete from nightly_rates
-      where property_id=${propertyId}::uuid
-        and reservation_room_id in ${tx(rooms.map((room) => room.id))}
-    `;
-    await tx`
-      update reservation_rooms set status='no_show',updated_at=now()
-      where reservation_id=${reservation.id}::uuid and property_id=${propertyId}::uuid
-    `;
-    await tx`
-      update reservations set status='no_show',notes=${addNightAuditNoShowMetadata(reservation.notes, { roomRentCharges, nightlyRates, commissionCents, at: new Date().toISOString() })},version=version+1,updated_at=now()
-      where id=${reservation.id}::uuid and property_id=${propertyId}::uuid
-    `;
-    await logReservationActivity(tx, { propertyId, systemName: "Night Audit" }, reservation.id, "Status", `Marked No Show by Night Audit for ${businessDate} · ${roomRentCharges.length} room night(s) reversed${commissionCents > 0 ? ` · OTA commission ${money(commissionCents)} reversed` : ""}`);
+    const released = await releaseOneUnarrived(tx, propertyId, businessDate, reservation, policy);
+    if (released.feeCents > 0) fees.push({ confirmationNumber: reservation.confirmationNumber, cents: released.feeCents });
   }
-  return reservations.length;
+  return { count: reservations.length, fees };
+}
+
+async function releaseOneUnarrived(
+  tx: Tx,
+  propertyId: string,
+  businessDate: string,
+  reservation: { id: string; notes: string | null; sourceType: string | null },
+  policy: NoShowFeePolicy,
+) {
+  const rooms = await tx<Array<{ id: string }>>`
+    select id from reservation_rooms
+    where reservation_id=${reservation.id}::uuid and property_id=${propertyId}::uuid
+    for update
+  `;
+  const roomRentCharges = await tx<Array<{ id: string; serviceDate: string; amountCents: number; taxCents: number }>>`
+    select c.id,c.service_date::text as "serviceDate",c.amount_cents as "amountCents",
+      coalesce(ct.amount_cents,0)::int as "taxCents"
+    from charges c
+    join folios f on f.id=c.folio_id
+    left join charge_taxes ct on ct.charge_id=c.id
+    where f.reservation_id=${reservation.id}::uuid and c.property_id=${propertyId}::uuid
+      and c.type='Room Rent' and c.status='posted'
+    for update of c
+  `;
+  const nightlyRates = rooms.length ? await tx<ReleasedNightlyRate[]>`
+    select reservation_room_id as "reservationRoomId",stay_date::text as "stayDate",
+      base_rate_cents as "baseRateCents",discount_cents as "discountCents",final_rate_cents as "finalRateCents"
+    from nightly_rates
+    where property_id=${propertyId}::uuid and reservation_room_id in ${tx(rooms.map((room) => room.id))}
+    for update
+  ` : [];
+  if (roomRentCharges.length) {
+    await tx`
+      update charges set status='voided',updated_at=now()
+      where id in ${tx(roomRentCharges.map((charge) => charge.id))}
+        and property_id=${propertyId}::uuid
+    `;
+  }
+  for (const charge of roomRentCharges) {
+    if (charge.amountCents > 0) await postProductionLedger(tx, {
+      propertyId,
+      businessDate: reversalBusinessDate(businessDate, charge.serviceDate),
+      resourceType: "night-audit-no-show",
+      resourceId: reservation.id,
+      description: `Night-audit no-show room-rent reversal · ${charge.serviceDate}`,
+      debitAccount: "Room Revenue",
+      creditAccount: "Guest Receivable",
+      amountCents: charge.amountCents,
+    });
+    if (charge.taxCents > 0) await postProductionLedger(tx, {
+      propertyId,
+      businessDate: reversalBusinessDate(businessDate, charge.serviceDate),
+      resourceType: "night-audit-no-show-tax",
+      resourceId: reservation.id,
+      description: `Night-audit no-show room-tax reversal · ${charge.serviceDate}`,
+      debitAccount: "Tax Payable",
+      creditAccount: "Guest Receivable",
+      amountCents: charge.taxCents,
+    });
+  }
+  // Same as a manual No Show: an unpaid OTA commission (and the OTA's
+  // settlement on the folio) is reversed; reinstatement restores it.
+  const commission = await readReservationCommission(tx, propertyId, reservation.id);
+  const commissionCents = commission.deducted || commission.paidCents === 0 ? commission.commissionCents : 0;
+  if (commissionCents > 0) {
+    await setReservationCommission(tx, { propertyId, reservationId: reservation.id, targetCents: 0, businessDate, reason: "Night-audit no-show commission reversal" });
+  }
+  // 8.2: the optional no-show fee (direct bookings only), posted to the
+  // first folio and kept on the no-show record so reinstating voids it.
+  const firstNight = roomRentCharges.length ? roomRentCharges.reduce((min, charge) => charge.serviceDate < min ? charge.serviceDate : min, roomRentCharges[0].serviceDate) : null;
+  const firstNightCents = firstNight
+    ? roomRentCharges.filter((charge) => charge.serviceDate === firstNight).reduce((sum, charge) => sum + charge.amountCents, 0)
+    : (() => { const first = [...nightlyRates].sort((a, b) => a.stayDate.localeCompare(b.stayDate))[0]; return first ? nightlyRates.filter((rate) => rate.stayDate === first.stayDate).reduce((sum, rate) => sum + rate.finalRateCents, 0) : 0; })();
+  const feeCents = noShowFeeCents(policy, { isOta: reservation.sourceType === "OTA", firstNightCents });
+  let feeChargeId: string | undefined;
+  if (feeCents > 0) {
+    const [folio] = await tx<Array<{ id: string; reservationRoomId: string | null }>>`
+      select id,reservation_room_id as "reservationRoomId" from folios
+      where reservation_id=${reservation.id}::uuid and property_id=${propertyId}::uuid
+      order by created_at limit 1 for update
+    `;
+    if (folio) {
+      const [fee] = await tx<Array<{ id: string }>>`
+        insert into charges (property_id,folio_id,reservation_room_id,type,description,service_date,amount_cents,taxable,status)
+        values (${propertyId}::uuid,${folio.id}::uuid,${folio.reservationRoomId ?? rooms[0]?.id ?? null}::uuid,'No-show Fee','No-show fee (Night Audit)',${businessDate}::date,${feeCents},false,'posted')
+        returning id
+      `;
+      feeChargeId = fee.id;
+      await postProductionLedger(tx, {
+        propertyId,
+        businessDate,
+        resourceType: "reservation-release-fee",
+        resourceId: fee.id,
+        description: "No-show fee (Night Audit)",
+        debitAccount: "Guest Receivable",
+        creditAccount: "Revenue:Cancellation Fees",
+        amountCents: feeCents,
+      });
+    }
+  }
+  if (rooms.length) await tx`
+    delete from nightly_rates
+    where property_id=${propertyId}::uuid
+      and reservation_room_id in ${tx(rooms.map((room) => room.id))}
+  `;
+  await tx`
+    update reservation_rooms set status='no_show',updated_at=now()
+    where reservation_id=${reservation.id}::uuid and property_id=${propertyId}::uuid
+  `;
+  await tx`
+    update reservations set status='no_show',notes=${addNightAuditNoShowMetadata(reservation.notes, { roomRentCharges, nightlyRates, commissionCents, at: new Date().toISOString(), ...(feeChargeId ? { feeCents, feeChargeId } : {}) })},version=version+1,updated_at=now()
+    where id=${reservation.id}::uuid and property_id=${propertyId}::uuid
+  `;
+  await logReservationActivity(tx, { propertyId, systemName: "Night Audit" }, reservation.id, "Status", `Marked No Show by Night Audit for ${businessDate} · ${roomRentCharges.length} room night(s) reversed${commissionCents > 0 ? ` · OTA commission ${money(commissionCents)} reversed` : ""}${feeChargeId ? ` · No-show fee ${money(feeCents)} posted` : ""}`);
+  return { feeCents: feeChargeId ? feeCents : 0 };
 }
 
 /** One line of what a night audit did, shown on the Night Audit page. */
@@ -193,8 +260,9 @@ export async function runNightAudit(tx: Tx, input: { propertyId: string; trigger
   // closed as no-shows before the business day advances. Their rent and tax
   // must be reversed at the same time so they do not remain in Revenue or a
   // guest folio after disappearing from Arrivals.
-  const noShows = await releaseUnarrivedReservations(tx, input.propertyId, day.businessDate);
-  steps.push({ step: "Processed no-shows", detail: noShows ? `${noShows} unarrived reservation${noShows === 1 ? "" : "s"} marked No Show; their room nights were reversed.` : "Every arrival was checked in or cancelled.", status: noShows ? "done" : "info" });
+  const { count: noShows, fees: noShowFees } = await releaseUnarrivedReservations(tx, input.propertyId, day.businessDate);
+  const feeDetail = noShowFees.length ? ` No-show fee posted: ${noShowFees.map((fee) => `${fee.confirmationNumber} ${usd(fee.cents)}`).join(", ")}.` : "";
+  steps.push({ step: "Processed no-shows", detail: noShows ? `${noShows} unarrived reservation${noShows === 1 ? "" : "s"} marked No Show; their room nights were reversed.${feeDetail}` : "Every arrival was checked in or cancelled.", status: noShows ? "done" : "info" });
   // The day's room charges and other posted charges are closed with the day.
   const [revenue] = await tx<Array<{ nights: number; rentCents: number; taxCents: number; extraCount: number; extraCents: number; paymentCents: number }>>`
     select
