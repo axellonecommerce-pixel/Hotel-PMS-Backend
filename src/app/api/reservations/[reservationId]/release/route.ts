@@ -57,17 +57,17 @@ async function routePOST(request: Request, context: { params: Promise<{ reservat
       }
       if (reservation.status !== "reserved") return { error: "Only a reserved stay can be cancelled or marked No Show.", httpStatus: 409 } as const;
 
-      // A no-show is a same-business-day arrival outcome. Future and past
-      // reservations must be handled through their appropriate workflow, not
-      // silently released as a no-show from an arbitrary date.
+      // A no-show is an arrival outcome: the arrival day has come (today's
+      // arrivals, or an overdue booking still Reserved after its day). A
+      // future booking is cancelled instead.
       if (input.action === "no-show") {
         const [openDay] = await tx<Array<{ businessDate: string }>>`
           select business_date::text as "businessDate" from business_days
           where property_id=${session.propertyId}::uuid and status='open'
           order by business_date limit 1
         `;
-        if (!openDay || reservation.arrivalDate !== openDay.businessDate) {
-          return { error: "A reservation can be marked No Show only on its current business-day arrival date.", httpStatus: 409 } as const;
+        if (!openDay || reservation.arrivalDate > openDay.businessDate) {
+          return { error: "A future reservation cannot be marked No Show. Cancel it instead.", httpStatus: 409 } as const;
         }
       }
 

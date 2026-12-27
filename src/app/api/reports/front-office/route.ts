@@ -84,7 +84,7 @@ async function routeGET(request: Request) {
 
     if (view === "arrivals" || view === "departures") {
       const arrivals = view === "arrivals";
-      const records = await sql<Array<{ id: string; date: string; confirmation: string; guest: string; rooms: string; roomType: string; nights: number; source: string; ratePlan: string; status: string; billTo: string; totalCents: number; balanceCents: number; checkInDate: string; departedTime: string; arCents: number; roomCount: number; overdue: boolean }>>`
+      const records = await sql<Array<{ id: string; date: string; confirmation: string; guest: string; remarks: string; rooms: string; roomType: string; nights: number; source: string; ratePlan: string; status: string; billTo: string; totalCents: number; balanceCents: number; checkInDate: string; departedTime: string; arCents: number; roomCount: number; overdue: boolean }>>`
         select r.id, (case when ${arrivals} then r.arrival_date else r.departure_date end)::text as date, r.confirmation_number as confirmation,
           g.first_name||' '||g.last_name as guest, ${roomList} as rooms, ${roomTypes} as "roomType",
           (r.departure_date - r.arrival_date)::int as nights, coalesce(bs.name,'Direct') as source,
@@ -93,6 +93,10 @@ async function routeGET(request: Request) {
           coalesce((select sum(ch.amount_cents + coalesce((select sum(ct.amount_cents) from charge_taxes ct where ct.charge_id=ch.id),0)) from charges ch join folios f on f.id=ch.folio_id where f.reservation_id=r.id and ch.status='posted'),0)::int as "totalCents",
           ${balance} as "balanceCents",
           r.arrival_date::text as "checkInDate",
+          -- Remarks staff or the booking left (special requests and notes).
+          coalesce(case when r.notes like '{%' then case when jsonb_typeof(r.notes::jsonb->'remarks')='object' then (
+            select string_agg(e->>'text', ' · ' order by e->>'createdAt') from jsonb_each(r.notes::jsonb->'remarks') d, jsonb_array_elements(case when jsonb_typeof(d.value)='array' then d.value else '[]'::jsonb end) e
+            where coalesce(e->>'text','')<>'') end else nullif(trim(r.notes),'') end,'') as remarks,
           coalesce((select to_char(max(rrx.checked_out_at) at time zone p.timezone,'HH12:MI AM') from reservation_rooms rrx where rrx.reservation_id=r.id),'') as "departedTime",
           coalesce((select sum(pay.amount_cents) from payments pay where pay.reservation_id=r.id and upper(pay.method)='DIRECT BILL'),0)::int as "arCents",
           greatest(1,(select count(*) from reservation_rooms rrc where rrc.reservation_id=r.id))::int as "roomCount",
@@ -122,7 +126,7 @@ async function routeGET(request: Request) {
         arrivals
           ? [{ label: "Arrivals", value: records.length, format: "number" }, { label: "Rooms", value: sum(records, (row) => row.roomCount), format: "number" }, { label: "Still Due In", value: done, format: "number" }, { label: "Overdue", value: overdue, format: "number" }, { label: "Room Nights", value: sum(records, (row) => row.nights), format: "number" }, { label: "Balance Due (Whole Stay)", value: sum(records, (row) => Math.max(0, row.balanceCents)), format: "money" }]
           : [{ label: "Departures", value: records.length, format: "number" }, { label: "Still Due Out", value: done, format: "number" }, { label: "Checked Out", value: records.filter((row) => row.status === "checked_out").length, format: "number" }, { label: "Open Balance", value: sum(records, (row) => Math.max(0, row.balanceCents)), format: "money" }],
-        [{ key: "date", label: arrivals ? "Arrival" : "Departure", format: "date" }, { key: "confirmation", label: "Confirmation" }, { key: "guest", label: "Guest" }, { key: "rooms", label: "Room" }, { key: "roomType", label: "Room Type" }, count("nights", "Nights"), { key: "source", label: "Source" }, { key: "ratePlan", label: "Rate Plan" }, { key: "billTo", label: "Bill To" }, { key: "status", label: "Status", format: "status" }, money("totalCents", "Folio Total"), money("balanceCents", "Balance")],
+        [{ key: "date", label: arrivals ? "Arrival" : "Departure", format: "date" }, { key: "confirmation", label: "Confirmation" }, { key: "guest", label: "Guest" }, { key: "rooms", label: "Room" }, { key: "roomType", label: "Room Type" }, count("nights", "Nights"), { key: "source", label: "Source" }, { key: "ratePlan", label: "Rate Plan" }, { key: "billTo", label: "Bill To" }, { key: "status", label: "Status", format: "status" }, ...(arrivals ? [{ key: "remarks", label: "Remarks" }] : []), money("totalCents", "Folio Total"), money("balanceCents", "Balance")],
         rows,
         arrivals ? "Lists every booking arriving in the range except cancellations. No-shows stay listed with their status. Overdue = still Reserved after its arrival day closed; the next night audit marks it a no-show. Balance Due is for the whole stay, including nights not stayed yet; In House Guest Balances and the Final Audit count only charges up to the day." : "Lists stays scheduled to depart in the range. Company stays are billed to the company at checkout.",
       );
@@ -137,8 +141,10 @@ async function routeGET(request: Request) {
         from charges ch join folios f on f.id=ch.folio_id where f.reservation_id=r.id and ch.status='posted' and ch.service_date <= ${endDate}::date),0)::int`;
       const paymentsUntil = sql`coalesce((select sum(pa.amount_cents) from payment_allocations pa join folios f on f.id=pa.folio_id join payments p on p.id=pa.payment_id
         where f.reservation_id=r.id and p.effective_date <= ${endDate}::date),0)::int`;
-      const records = await sql<Array<{ id: string; rooms: string; guest: string; arrival: string; departure: string; status: string; billTo: string; chargesCents: number; paymentsCents: number; balanceCents: number; depositCents: number }>>`
-        select r.id, ${roomList} as rooms, g.first_name||' '||g.last_name as guest, r.arrival_date::text as arrival, r.departure_date::text as departure,
+      const records = await sql<Array<{ id: string; rooms: string; guest: string; arrival: string; departure: string; status: string; billTo: string; chargesCents: number; paymentsCents: number; balanceCents: number; depositCents: number; vehicle: string }>>`
+        select r.id, ${roomList} as rooms, g.first_name||' '||g.last_name as guest,
+          -- 5.2: the guest's vehicle, so staff can match cars in the lot.
+          coalesce((select concat_ws(' · ', nullif(v.plate,''), nullif(concat_ws(' ', nullif(v.color,''), nullif(v.make,'')),'')) from guest_vehicles v where v.guest_id=g.id order by v.updated_at desc limit 1),'') as vehicle, r.arrival_date::text as arrival, r.departure_date::text as departure,
           case when r.status='checked_in' then 'In House' else 'Checked Out' end as status,
           coalesce(c.name,'Guest') as "billTo",
           ${chargesUntil} as "chargesCents",
@@ -154,7 +160,7 @@ async function routeGET(request: Request) {
       const inHouse = records.filter((row) => row.status === "In House").length;
       return respond(
         [{ label: "Stays", value: records.length, format: "number" }, { label: "Still In House", value: inHouse, format: "number" }, { label: "Charges", value: sum(records, (row) => row.chargesCents), format: "money" }, { label: "Payments", value: sum(records, (row) => row.paymentsCents), format: "money" }, { label: "Balance", value: sum(records, (row) => row.balanceCents), format: "money" }],
-        [{ key: "rooms", label: "Room" }, { key: "guest", label: "Guest" }, { key: "arrival", label: "Arrival", format: "date" }, { key: "departure", label: "Departure", format: "date" }, { key: "status", label: "Status" }, { key: "billTo", label: "Bill To" }, money("chargesCents", "Charges"), money("paymentsCents", "Payments"), money("balanceCents", "Balance"), money("depositCents", "Deposit Held")],
+        [{ key: "rooms", label: "Room" }, { key: "guest", label: "Guest" }, { key: "arrival", label: "Arrival", format: "date" }, { key: "departure", label: "Departure", format: "date" }, { key: "status", label: "Status" }, { key: "vehicle", label: "Vehicle" }, { key: "billTo", label: "Bill To" }, money("chargesCents", "Charges"), money("paymentsCents", "Payments"), money("balanceCents", "Balance"), money("depositCents", "Deposit Held")],
         records,
         `Stays in house at any time from ${startDate} to ${endDate}, with each balance as of ${endDate}: charges dated up to then minus payments received by then. Guests must settle before checkout; company balances move to the company invoice.`,
       );

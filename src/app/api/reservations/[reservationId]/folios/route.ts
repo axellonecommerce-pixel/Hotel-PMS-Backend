@@ -28,8 +28,9 @@ async function routeGET(request: Request, context: { params: Promise<{ reservati
     const session = await requirePropertySession(request, "folios.manage");
     const reservationId = await routeParams(context);
     if (!z.string().uuid().safeParse(reservationId).success) return Response.json({ error: "A valid reservation is required." }, { status: 400 });
-    const folios = await productionSql()<Array<{ id: string; number: string; name: string; reservationRoomId: string | null; sentAt: string | null }>>`
-      select id,number,name,reservation_room_id as "reservationRoomId",sent_at::text as "sentAt"
+    const folios = await productionSql()<Array<{ id: string; number: string; name: string; reservationRoomId: string | null; sentAt: string | null; routedRoomIds: string[] }>>`
+      select id,number,name,reservation_room_id as "reservationRoomId",sent_at::text as "sentAt",
+        (select coalesce(array_agg(rr.id::text), '{}') from reservation_rooms rr where rr.room_charge_folio_id=folios.id) as "routedRoomIds"
       from folios
       where property_id=${session.propertyId}::uuid and reservation_id=${reservationId}::uuid and status <> 'closed'
       order by reservation_room_id nulls last,created_at
@@ -143,8 +144,8 @@ async function routePATCH(request: Request, context: { params: Promise<{ reserva
         for update
       `;
       if (!reservation) throw new Error("Reservation not found.");
-      const [targetFolio] = await tx<Array<{ id: string; number: string }>>`
-        select id,number from folios
+      const [targetFolio] = await tx<Array<{ id: string; number: string; reservationRoomId: string | null }>>`
+        select id,number,reservation_room_id as "reservationRoomId" from folios
         where id=${parsed.data.folioId}::uuid and property_id=${session.propertyId}::uuid
           and reservation_id=${reservation.id}::uuid and status='open'
         for update
@@ -167,8 +168,14 @@ async function routePATCH(request: Request, context: { params: Promise<{ reserva
         update charges set folio_id=${targetFolio.id}::uuid,updated_at=now()
         where id in ${tx(charges.map((charge) => charge.id))}
       `;
-      await logReservationActivity(tx, session, reservationId, "Folio", `Room charges moved to folio ${targetFolio.number}`);
-      return { folioId: targetFolio.id, folioNumber: targetFolio.number, movedChargeIds: charges.map((charge) => charge.id) };
+      // 1.3: remember the route, so room rent posted later (rate edits,
+      // extensions) follows. Back on a room folio, the route is cleared.
+      const routed = targetFolio.reservationRoomId === null;
+      await tx`update reservation_rooms set room_charge_folio_id=${routed ? targetFolio.id : null} where id=${reservationRoom.id}::uuid`;
+      await logReservationActivity(tx, session, reservationId, "Folio", routed
+        ? `Room charges moved to folio ${targetFolio.number}; later room rent and tax for this room go there too`
+        : `Room charges moved to folio ${targetFolio.number}`);
+      return { folioId: targetFolio.id, folioNumber: targetFolio.number, movedChargeIds: charges.map((charge) => charge.id), routed };
     });
     return Response.json(result);
   } catch (error) {

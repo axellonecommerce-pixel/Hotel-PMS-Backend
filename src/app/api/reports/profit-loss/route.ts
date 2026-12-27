@@ -5,6 +5,7 @@ import { hasProductionDatabase, productionSql } from "@/server/db/production";
 import { propertyBusinessDate } from "@/server/finance/production-finance";
 import { OTA_COMMISSION_CATEGORY } from "@/server/finance/ota-commission";
 import { withRequestContext } from "@/server/db/request-context";
+import { accountType } from "@/server/finance/chart-of-accounts";
 
 type Row = { source: "room" | "folio" | "misc" | "tax" | "ota" | "expense" | "paidOut" | "payroll" | "promotion"; category: string; month: string; cents: number };
 
@@ -38,7 +39,7 @@ async function routeGET(request: Request) {
     const businessDate = await propertyBusinessDate(sql, session.propertyId);
     const end = range.data.end > businessDate ? businessDate : range.data.end;
     if (end < start) return Response.json({ start, end: range.data.end, postedThrough: businessDate, rows: [] });
-    const [ledger, expenses, paidOuts, payroll, promotions, cardFees] = await Promise.all([
+    const [ledger, expenses, paidOuts, payroll, promotions, cardFees, accounts] = await Promise.all([
       sql<Row[]>`
         select case
             when account='Room Revenue' then 'room'
@@ -87,9 +88,20 @@ async function routeGET(request: Request) {
         from card_settlements where property_id=${session.propertyId}::uuid and fee_cents > 0 and deposit_date between ${start}::date and ${end}::date
         group by 3
       `,
+      // 6.2: every ledger account in the range, as the Trial Balance reads
+      // it, to check the statement's revenue and tax against it.
+      sql<Array<{ account: string; cents: number }>>`
+        select account, sum(credit_cents-debit_cents)::int as cents from ledger_entries
+        where property_id=${session.propertyId}::uuid and business_date between ${start}::date and ${end}::date
+        group by account
+      `,
     ]);
+    const trialBalance = {
+      revenueCents: accounts.filter((row) => accountType(row.account) === "Revenue").reduce((total, row) => total + row.cents, 0),
+      taxCents: accounts.filter((row) => row.account === "Tax Payable").reduce((total, row) => total + row.cents, 0),
+    };
     const rows = [...ledger, ...expenses, ...paidOuts, ...payroll, ...promotions, ...cardFees].filter((row) => row.cents !== 0);
-    return Response.json({ start, end: range.data.end, postedThrough: end, rows });
+    return Response.json({ start, end: range.data.end, postedThrough: end, rows, trialBalance });
   } catch (error) { return propertyAccessResponse(error); }
 }
 

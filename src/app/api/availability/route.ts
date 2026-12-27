@@ -1,7 +1,7 @@
 import { z } from "zod";
 
 import { roomInventory } from "@/server/rates/inventory";
-import { addDays, rateCalendarRestriction } from "@/server/rates/rate-calendar";
+import { addDays, RATE_CALENDAR_DAY_COLUMNS, rateCalendarRestriction, soldOutReason, type RateCalendarDay } from "@/server/rates/rate-calendar";
 import { propertyAccessResponse, requirePropertySession } from "@/server/auth/property-session";
 import { hasProductionDatabase, productionSql } from "@/server/db/production";
 import { calculateAvailabilityRateCents } from "@/domain/rules/availability";
@@ -111,9 +111,10 @@ async function routeGET(request: Request) {
       group by rt.settings_id,rt.name
     `;
     // Rate calendar: dated rates, closed dates and minimum stays for these nights.
-    const calendarRowsQuery = productionSql()<Array<{ roomTypeId: string; stayDate: string; rateCents: number | null; minStay: number | null; closed: boolean }>>`
-      select room_type_id as "roomTypeId", stay_date::text as "stayDate", rate_cents as "rateCents", min_stay as "minStay", closed
-      from rate_calendar where property_id=${session.propertyId}::uuid and stay_date >= ${parsed.data.checkIn}::date and stay_date < ${occupiedUntil}::date
+    // Through the checkout date too, for Closed to Departure.
+    const calendarRowsQuery = productionSql()<Array<RateCalendarDay & { roomTypeId: string }>>`
+      select room_type_id as "roomTypeId", ${productionSql().unsafe(RATE_CALENDAR_DAY_COLUMNS)}
+      from rate_calendar where property_id=${session.propertyId}::uuid and stay_date >= ${parsed.data.checkIn}::date and stay_date <= ${occupiedUntil}::date
     `;
     // Rooms-to-sell caps from the Rate Calendar limit each night's count.
     const inventoryQuery = roomInventory(productionSql(), session.propertyId, parsed.data.checkIn, addDays(occupiedUntil, -1));
@@ -163,12 +164,17 @@ async function routeGET(request: Request) {
         unassignedLeft.set(roomType.name, (unassignedLeft.get(roomType.name) ?? 0) - byName);
         const unassignedHere = ownHere + byName;
         const sellable = Math.min(...[...(inventory.get(roomType.id)?.values() ?? [])].map((day) => day.available), Number.POSITIVE_INFINITY);
+        const roomCount = Math.max(0, Math.min(availableRoomNumbers.length - unassignedHere, sellable));
+        // Why none are left: a sold-out night, the rooms-to-sell cap, or every room out of order.
+        const nightStock = [...(inventory.get(roomType.id)?.entries() ?? [])].map(([date, day]) => ({ date, ...day })).sort((left, right) => left.date.localeCompare(right.date));
+        const unavailable = roomCount > 0 || restriction ? null : soldOutReason(nightStock) ?? "No room of this type is free for these dates.";
         return {
           roomTypeId: roomType.id,
           name: roomType.name,
           shortLabel: roomType.shortLabel || roomType.name.slice(0, 4).toUpperCase(),
           availableRoomNumbers,
-          roomCount: Math.max(0, Math.min(availableRoomNumbers.length - unassignedHere, sellable)),
+          roomCount,
+          unavailable,
           nightlyRateCents: rateCents,
           nightlyRatesCents,
           restriction,
